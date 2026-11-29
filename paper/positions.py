@@ -12,7 +12,7 @@ from config import load_strategy
 from data.loader import get_loader
 from models.trade import TradePlan
 from strategy.exit_rules import calc_pnl, check_bar_exit
-from ui.journal import save_journal
+from paper.journal import save_journal
 
 PAPER_TYPE = "paper"
 MANUAL_TYPE = "manual"

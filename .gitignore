@@ -40,5 +40,4 @@ backtest/output/
 *.png
 !docs/**/*.png
 
-# Streamlit
-.streamlit/secrets.toml
+

@@ -15,7 +15,7 @@ Given today's end-of-day market data for the NIFTY 50 universe, TAA answers:
 ## Architecture
 
 ```
-Market Data → Normalizer → TA Engine → Qualification Gates → Trade Plan → [Backtest | Streamlit | LLM]
+Market Data → Normalizer → TA Engine → Qualification Gates → Trade Plan → [Backtest | LLM]
 ```
 
 Signal priority (from Zerodha Varsity TA methodology):
@@ -45,21 +45,6 @@ Rules are encoded from [Zerodha Varsity Module 2 — Technical Analysis](https:/
 └── tests/
 ```
 
-## Milestones
-
-| # | Milestone | Status |
-|---|-----------|--------|
-| 0 | Repo bootstrap + plan | Done |
-| 1 | Strategy specification (`strategy.yaml`, models) | Done |
-| 2 | Market data layer (pluggable loader) | Done |
-| 3 | Technical analysis engine | Done |
-| 4 | Trade qualification + scanner | Done |
-| 5 | Backtesting (validation gate) | Done |
-| 6 | Streamlit UI | Done |
-| 7 | OpenAI analyst layer | Done |
-
-See [PLAN.md](PLAN.md) for full story-level breakdown.
-
 ## Quick start
 
 ```bash
@@ -75,8 +60,14 @@ uv run python -m strategy.scanner --date 2026-09-18 --verbose
 # Backtest
 uv run python -m backtest.run --start 2024-01-01 --end 2026-09-01
 
-# Streamlit UI
-uv run streamlit run app.py
+# Run daily EOD workflow
+uv run trading run-daily
+
+# Show config
+uv run trading config show
+
+# Check health
+uv run trading health
 ```
 
 ### Family launcher (same Mac, no terminal)
@@ -97,6 +88,9 @@ Double-click **`scripts/Launch Trading Analyst.command`**. The first run may tak
 3. **Gated qualification** — mandatory gates first, confirmatory indicators last
 4. **Backtest before live recommendations** — Milestone 5 blocks UI/LLM
 5. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
+5. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
+5. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
+6. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
 
 ## License
 

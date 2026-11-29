@@ -30,7 +30,7 @@ def _sample_plan() -> TradePlan:
 @pytest.fixture(autouse=True)
 def isolated_journal(tmp_path, monkeypatch):
     path = tmp_path / "trades.json"
-    monkeypatch.setattr("ui.journal.JOURNAL_PATH", path)
+    monkeypatch.setattr("paper.journal.JOURNAL_PATH", path)
 
 
 def test_open_paper_blocks_duplicate_symbol():

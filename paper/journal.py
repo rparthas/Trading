@@ -1,14 +1,13 @@
-"""Local JSON trade journal storage for the Streamlit UI."""
+"""Local JSON trade journal — reusable persistence for paper and manual entries."""
 
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).parent.parent
-JOURNAL_PATH = PROJECT_ROOT / "data" / "journal" / "trades.json"
+JOURNAL_PATH = Path(__file__).resolve().parent.parent / "data" / "journal" / "trades.json"
 
 
 def load_journal() -> list[dict[str, Any]]:

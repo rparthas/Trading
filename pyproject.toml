@@ -12,7 +12,6 @@ dependencies = [
     "yfinance>=0.2.36",
     "pyarrow>=15.0.0",
     "ta-lib>=0.4.28; sys_platform != 'win32'",
-    "streamlit>=1.32.0",
     "plotly>=5.19.0",
     "openai>=1.14.0",
     "matplotlib>=3.8.0",
@@ -26,8 +25,7 @@ dev = [
 ]
 
 [project.scripts]
-taa-scan = "strategy.scanner:main"
-taa-backtest = "backtest.run:main"
+trading = "cli.main:main"
 
 [tool.uv]
 package = false
