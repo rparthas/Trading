@@ -15,7 +15,7 @@ Given today's end-of-day market data for the NIFTY 50 universe, TAA answers:
 ## Architecture
 
 ```
-Market Data → Normalizer → TA Engine → Qualification Gates → Trade Plan → [Backtest | LLM]
+Market Data → Normalizer → TA Engine → Qualification Gates → Trade Plan → [Backtest | CLI]
 ```
 
 Signal priority (from Zerodha Varsity TA methodology):
@@ -45,6 +45,35 @@ Rules are encoded from [Zerodha Varsity Module 2 — Technical Analysis](https:/
 └── tests/
 ```
 
+## CLI Commands
+
+```
+trading init                      Initialize local data directories
+trading scan [--date YYYY-MM-DD]  Scan the universe for trade setups
+  --verbose                       Show funnel report
+trading analyze SYMBOL [--date]   Analyze a single symbol
+trading paper status              Show paper-trading status
+trading paper positions           List paper positions
+  --direction LONG|SHORT          Filter by direction
+  --status OPEN|CLOSED            Filter by status
+trading paper refresh [--date]    Refresh open paper positions
+trading backtest --start YYYY-MM-DD --end YYYY-MM-DD [--symbols A B ...] Run historical backtest
+trading config show               Print current strategy configuration
+trading health                    Show system health
+```
+
+### Full command reference
+
+- `trading init` — Create `data/cache/`, `data/cache/audits/`, `data/journal/` directories
+- `trading scan [--date YYYY-MM-DD] [--verbose]` — Scan NIFTY 50 universe; shows candidates, qualified, rejected with funnel breakdown
+- `trading analyze SYMBOL [--date YYYY-MM-DD]` — Single symbol analysis; decision, pattern, rejection reason
+- `trading paper status` — Paper position overview: open count, closed count, manual entries
+- `trading paper positions` — List open/closed positions; filter by `--direction` or `--status`
+- `trading paper refresh [--date YYYY-MM-DD]` — Refresh all open positions using EOD data
+- `trading backtest --start YYYY-MM-DD --end YYYY-MM-DD [--symbols ...]` — Historical backtest; saves equity curve and trades log
+- `trading config show` — Full strategy.yaml configuration output
+- `trading health` — System health check: config, journal, universe, strategy version
+
 ## Quick start
 
 ```bash
@@ -60,17 +89,25 @@ uv run python -m strategy.scanner --date 2026-09-18 --verbose
 # Backtest
 uv run python -m backtest.run --start 2024-01-01 --end 2026-09-01
 
-# Run daily EOD workflow
-uv run trading run-daily
+# Show current strategy configuration
+uv run python -m cli.main config show
 
-# Show config
-uv run trading config show
-
-# Check health
-uv run trading health
+# Check system health
+uv run python -m cli.main health --format json
 ```
 
-### Family launcher (same Mac, no terminal)
+### Using the CLI entry point
+
+The Trading Analyst Agent is also available as a console script:
+
+```bash
+trading init
+trading scan --date 2026-09-18 --verbose
+trading config show
+trading health
+```
+
+Family launcher (same Mac, no terminal)
 
 Double-click **`scripts/Launch Trading Analyst.command`**. The first run may take a minute while dependencies install; after that it opens the app in your browser.
 
@@ -88,9 +125,6 @@ Double-click **`scripts/Launch Trading Analyst.command`**. The first run may tak
 3. **Gated qualification** — mandatory gates first, confirmatory indicators last
 4. **Backtest before live recommendations** — Milestone 5 blocks UI/LLM
 5. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
-5. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
-5. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
-6. **Pluggable data sources** — Yahoo/NSE/Kite behind `DataLoader` interface
 
 ## License
 
