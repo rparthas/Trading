@@ -10,8 +10,8 @@ data:
   cache_dir: data/cache
 
 universe:
-  type: nifty50
-  symbols_source: config/nifty50.csv
+  type: nifty100
+  symbols_source: config/nifty100.csv
 
 timeframe:
   primary: 1d

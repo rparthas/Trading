@@ -208,7 +208,7 @@ def cmd_health(args: argparse.Namespace) -> int:
 
         cfg = load_strategy()
         checks["strategy_version"] = cfg.get("version", "unknown")
-        checks["universe"] = cfg.get("universe", {}).get("type", "nifty50")
+        checks["universe"] = cfg.get("universe", {}).get("type", "nifty100")
     except Exception as exc:  # noqa: BLE001
         checks["config"] = False
         checks["error"] = str(exc)

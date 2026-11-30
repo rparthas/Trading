@@ -6,7 +6,7 @@ Python computes every trade decision — entry, stop, target, position size, and
 
 ## What it does
 
-Given today's end-of-day market data for the NIFTY 50 universe, TAA answers:
+Given today's end-of-day market data for the NIFTY 100 universe, TAA answers:
 
 > Are there any technically valid trades today, and if so, what are the exact parameters?
 
@@ -34,7 +34,7 @@ Rules are encoded from [Zerodha Varsity Module 2 — Technical Analysis](https:/
 ├── PLAN.md              # Story-level execution plan
 ├── config/
 │   ├── strategy.yaml    # Machine-readable strategy contract
-│   └── nifty50.csv      # Universe constituents
+│   └── nifty100.csv      # Universe constituents
 ├── data/                # Data loaders, normalizer, cache
 ├── patterns/            # Candlesticks, trend, S/R, Dow
 ├── indicators/          # RSI, MACD, moving averages

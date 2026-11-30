@@ -78,7 +78,7 @@ def scan_universe(
 
     result = ScanResult(
         scan_date=scan_date,
-        universe=cfg.get("universe", {}).get("type", "nifty50"),
+        universe=cfg.get("universe", {}).get("type", "nifty100"),
         candidates=len(symbols) - len(no_pattern),
         qualified=qualified,
         rejected=rejected,

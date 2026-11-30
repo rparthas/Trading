@@ -10,8 +10,8 @@ def test_strategy_yaml_loads():
     assert cfg["volume"]["minimum_ratio"] == 1.0
 
 
-def test_nifty50_universe_count():
+def test_nifty100_universe_count():
     symbols = load_universe()
-    assert len(symbols) == 50
+    assert len(symbols) == 100
     assert "RELIANCE" in symbols
     assert "TCS" in symbols
