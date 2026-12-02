@@ -58,6 +58,7 @@ trading paper positions           List paper positions
   --status OPEN|CLOSED            Filter by status
 trading paper refresh [--date]    Refresh open paper positions
 trading backtest --start YYYY-MM-DD --end YYYY-MM-DD [--symbols A B ...] Run historical backtest
+trading paper performance [--portfolio NAME] [--json] [--csv] [--historical] — Generate portfolio performance report with all metrics
 trading config show               Print current strategy configuration
 trading health                    Show system health
 ```

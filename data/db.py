@@ -34,7 +34,7 @@ from typing import Any, Iterator
 
 DATABASE_PATH = Path(__file__).resolve().parent.parent / "data" / "db" / "trading.db"
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 BASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -236,9 +236,41 @@ CREATE INDEX IF NOT EXISTS idx_trading_runs_date ON trading_runs(run_date);
 CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp ON audit_events(timestamp);
 """
 
+BASE_SCHEMA_SQL = BASE_SCHEMA_SQL + """
+
+CREATE TABLE IF NOT EXISTS daily_run_states (
+    run_id TEXT PRIMARY KEY,
+    trade_date DATE NOT NULL,
+    stages TEXT NOT NULL DEFAULT '{}',
+    idempotency_key TEXT,
+    locked INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at DATE NOT NULL,
+    updated_at DATE NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_run_states_date ON daily_run_states(trade_date);
+CREATE INDEX IF NOT EXISTS idx_daily_run_states_idempotency_key ON daily_run_states(idempotency_key);
+"""
+
 MIGRATIONS: dict[int, str] = {
     1: """
 """ + BASE_SCHEMA_SQL + """
+""",
+    2: """
+CREATE TABLE IF NOT EXISTS daily_run_states (
+    run_id TEXT PRIMARY KEY,
+    trade_date DATE NOT NULL,
+    stages TEXT NOT NULL DEFAULT '{}',
+    idempotency_key TEXT,
+    locked INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at DATE NOT NULL,
+    updated_at DATE NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_run_states_date ON daily_run_states(trade_date);
+CREATE INDEX IF NOT EXISTS idx_daily_run_states_idempotency_key ON daily_run_states(idempotency_key);
 """,
 }
 
@@ -248,8 +280,8 @@ SCHEMA_SQL = BASE_SCHEMA_SQL
 class Database:
     """SQLite database wrapper with typed operations."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path or DATABASE_PATH
+    def __init__(self, path: Path | str | None = None) -> None:
+        self.path = Path(path or DATABASE_PATH)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = None
 

@@ -1,5 +1,10 @@
 """Paper trading — simulated positions stored in the journal."""
 
+from paper.execution import (
+    ExecutionEngine,
+    OrderStatus,
+    SlippageType,
+)
 from paper.positions import (
     close_paper_entry,
     open_paper_from_plan,
@@ -14,4 +19,7 @@ __all__ = [
     "paper_open_entries",
     "refresh_paper_entries",
     "split_journal_entries",
+    "ExecutionEngine",
+    "OrderStatus",
+    "SlippageType",
 ]

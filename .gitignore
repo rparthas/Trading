@@ -21,6 +21,9 @@ htmlcov/
 *.pem
 credentials.json
 
+# Local config overrides
+config/settings.local.yaml
+
 # Data cache
 data/cache/
 *.parquet

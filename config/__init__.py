@@ -1,33 +1,51 @@
-"""Strategy configuration loader."""
+"""Configuration package for the trading platform."""
 
-from pathlib import Path
+from config.models import (
+    ExecutionConfig,
+    MarketDataConfig,
+    PortfolioConfig,
+    ResearchConfig,
+    RiskConfig,
+    Settings,
+    ShortSellingConfig,
+    StrategyConfig,
+    TimeframeConfig,
+    UniverseConfig,
+)
+from config.settings import get_settings, load_settings, reload_settings
 
-import yaml
+__all__ = [
+    # Models
+    "MarketDataConfig",
+    "UniverseConfig",
+    "TimeframeConfig",
+    "StrategyConfig",
+    "RiskConfig",
+    "PortfolioConfig",
+    "ExecutionConfig",
+    "ShortSellingConfig",
+    "ResearchConfig",
+    "Settings",
+    # Functions
+    "load_settings",
+    "get_settings",
+    "reload_settings",
+]
 
-CONFIG_DIR = Path(__file__).parent
-STRATEGY_PATH = CONFIG_DIR / "strategy.yaml"
-NIFTY50_PATH = CONFIG_DIR / "nifty50.csv"
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Backward compatibility
+from config import loader as _legacy_loader
 
+load_strategy = _legacy_loader.load_strategy
 
-def load_strategy(path: Path | None = None) -> dict:
-    with open(path or STRATEGY_PATH) as f:
-        return yaml.safe_load(f)
+# Use new universe loader but return simple list of symbols for backward compatibility
+from data.universe import load_universe as _load_universe_data
 
+def load_universe(path=None):
+    """Load trading universe and return list of symbols (backward compatible)."""
+    universe = _load_universe_data(path)
+    return universe.to_nse_symbols()
 
-def load_universe(path: Path | None = None) -> list[str]:
-    import pandas as pd
-
-    if path is None:
-        cfg = load_strategy()
-        symbols_source = cfg.get("universe", {}).get("symbols_source", "nifty50.csv")
-        # Handle both relative paths (with/without config/ prefix)
-        if not Path(symbols_source).is_absolute():
-            if symbols_source.startswith("config/"):
-                path = PROJECT_ROOT / symbols_source
-            else:
-                path = CONFIG_DIR / symbols_source
-        else:
-            path = Path(symbols_source)
-    df = pd.read_csv(path)
-    return df["symbol"].tolist()
+STRATEGY_PATH = _legacy_loader.STRATEGY_PATH
+NIFTY50_PATH = _legacy_loader.NIFTY50_PATH
+CONFIG_DIR = _legacy_loader.CONFIG_DIR
+PROJECT_ROOT = _legacy_loader.PROJECT_ROOT

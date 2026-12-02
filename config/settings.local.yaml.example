@@ -1,0 +1,22 @@
+# Local configuration overrides (copy to settings.local.yaml and modify)
+# This file is gitignored - use for machine-specific settings
+
+# Example: Override initial capital for local testing
+# portfolio:
+#   initial_capital: 1000000
+
+# Example: Use different data provider
+# market_data:
+#   provider: "nse"
+
+# Example: Enable backtest mode
+# execution:
+#   mode: "backtest"
+
+# Example: Disable short selling for testing
+# short_selling:
+#   enabled: false
+
+# Example: Custom cache directory
+# market_data:
+#   cache_dir: "/tmp/trading_cache"

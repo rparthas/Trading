@@ -1,0 +1,50 @@
+# Trading Platform Configuration
+# This file contains all configuration domains.
+# Override with config/settings.local.yaml or environment variables (TRADING_*)
+
+# Market data configuration
+market_data:
+  provider: "yfinance"
+  symbol_suffix: ".NS"
+  cache_dir: "data/cache"
+
+# Portfolio configuration
+portfolio:
+  name: "primary-paper"
+  initial_capital: 500000
+  currency: "INR"
+  universe:
+    type: "nifty100"
+    symbols_source: "config/nifty100.csv"
+  strategy:
+    version: "1.0.0"
+    timeframe:
+      primary: "1d"
+      lookback_months: 12
+      sr_lookback_months: 24
+      holding_period_days: [3, 10]
+  risk:
+    max_risk_per_trade_pct: 0.5
+    max_position_pct: 10.0
+    max_open_positions: 5
+    max_gross_exposure_pct: 100.0
+    indicator_confirmation_size_multiplier: 1.25
+
+# Paper execution configuration
+execution:
+  mode: "paper"
+  fill_policy: "next_session_open"
+  slippage_bps: 10
+  brokerage_enabled: true
+
+# Short selling configuration
+short_selling:
+  enabled: true
+  synthetic: true
+  max_short_exposure_pct: 50.0
+  borrow_cost_annual_pct: 0.0
+
+# Research and experimental configuration
+research:
+  isolated_portfolios: true
+  auto_promote_experiments: false
