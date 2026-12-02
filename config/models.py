@@ -101,11 +101,25 @@ class ShortSellingConfig(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
 
+class RegimeConfig(BaseModel):
+    """Market regime classification configuration."""
+
+    bullish_rsi_threshold: float = Field(default=55.0, ge=0, le=100)
+    bearish_rsi_threshold: float = Field(default=45.0, ge=0, le=100)
+    adx_trend_threshold: float = Field(default=25.0, ge=0, le=100)
+    adx_sideways_threshold: float = Field(default=25.0, ge=0, le=100)
+    high_volatility_atr_pct: float = Field(default=2.0, gt=0, le=50)
+    low_volatility_atr_pct: float = Field(default=0.5, gt=0, le=50)
+
+    model_config = ConfigDict(validate_assignment=True)
+
+
 class ResearchConfig(BaseModel):
     """Research and experimental configuration."""
 
     isolated_portfolios: bool = True
     auto_promote_experiments: bool = False
+    regime: RegimeConfig = Field(default_factory=RegimeConfig)
 
     model_config = ConfigDict(validate_assignment=True)
 
@@ -118,6 +132,7 @@ class Settings(BaseModel):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     short_selling: ShortSellingConfig = Field(default_factory=ShortSellingConfig)
     research: ResearchConfig = Field(default_factory=ResearchConfig)
+    regime: RegimeConfig = Field(default_factory=RegimeConfig)
 
     model_config = ConfigDict(validate_assignment=True, extra="forbid")
 

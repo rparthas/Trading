@@ -788,6 +788,60 @@ def cmd_diagnostics_signals(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def cmd_regime(args: argparse.Namespace) -> int:
+    """Classify market regime for research."""
+    from data.regime import classify_regime, MarketRegime
+    from config.models import RegimeConfig
+    import pandas as pd
+
+    # Get historical data for regime classification
+    from data.cache import load_ohlcv
+    from data.universe import load_universe
+    from datetime import date
+
+    symbols = args.symbols if args.symbols else load_universe()
+    scan_date = _resolve_date(args.date)
+
+    regime_results = []
+    for symbol in symbols:
+        try:
+            df = load_ohlcv(symbol, scan_date, scan_date)
+            if df is None or df.empty:
+                continue
+            regime = classify_regime(df, RegimeConfig())
+            regime_results.append({
+                "symbol": symbol,
+                "date": regime.date.isoformat(),
+                "regime": regime.regime,
+                "confidence": regime.confidence,
+                "indicators": regime.indicators,
+                "explanation": regime.explanation,
+            })
+        except Exception as e:
+            regime_results.append({
+                "symbol": symbol,
+                "date": scan_date.isoformat(),
+                "regime": "insufficient_data",
+                "confidence": 0.0,
+                "indicators": {},
+                "explanation": str(e),
+            })
+
+    if args.format == "json":
+        _print_json({"date": scan_date.isoformat(), "regimes": regime_results})
+        return 0
+
+    from collections import Counter
+    counts = Counter(r["regime"] for r in regime_results)
+    print(f"Market Regime Classification — {scan_date}")
+    print(f"  Symbols classified: {len(regime_results)}")
+    for regime, count in sorted(counts.items()):
+        print(f"  {regime}: {count}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trading", description="Trading Analyst Agent CLI")
     parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
@@ -936,6 +990,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp_compare.add_argument("experiment_b", help="Second experiment ID")
     p_exp_compare.add_argument("--format", choices=["text", "json"], default="text")
     p_exp_compare.set_defaults(func=cmd_experiment_compare)
+
+    # regime
+    p_regime = sub.add_parser("regime", help="Market regime classification")
+    regime_sub = p_regime.add_subparsers(dest="regime_command", required=True)
+
+    p_regime_classify = regime_sub.add_parser("classify", help="Classify market regime")
+    p_regime_classify.add_argument("--date", help="Scan date (YYYY-MM-DD)")
+    p_regime_classify.add_argument("--symbols", nargs="*", help="Symbols to classify (default: universe)")
+    p_regime_classify.add_argument("--format", choices=["text", "json"], default="text")
+    p_regime_classify.set_defaults(func=cmd_regime)
 
     # diagnostics
     p_diag = sub.add_parser("diagnostics", help="Signal and rejection diagnostics")
