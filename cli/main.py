@@ -500,7 +500,7 @@ def cmd_experiment_list(args: argparse.Namespace) -> int:
 
 
 def cmd_experiment_run(args: argparse.Namespace) -> int:
-    """Run an experiment (backtest or live simulation)."""
+    """Run an experiment (backtest or live simulation) with parameter overrides."""
     from data.db import get_db, ExperimentDefinitionRepository, ExperimentRunRepository
     from datetime import date
     from decimal import Decimal
@@ -522,10 +522,11 @@ def cmd_experiment_run(args: argparse.Namespace) -> int:
         print(f"ERROR: Experiment {exp_id} not found", file=sys.stderr)
         return 1
 
-    # Parse config
+    # Parse config and overrides
     import json
-    config = json.loads(exp.get("config_json", "{}"))
-    strategy_version = config.get("strategy_version", exp.get("base_strategy_version", "latest"))
+    config = json.loads(exp.get("config_json") or "{}")
+    strategy_version = config.get("strategy_version") or exp.get("base_strategy_version") or "latest"
+    overrides = json.loads(args.overrides) if args.overrides else {}
 
     # Create experiment run
     run_repo = ExperimentRunRepository()
@@ -545,6 +546,8 @@ def cmd_experiment_run(args: argparse.Namespace) -> int:
         print(f"  Run Date:      {run_date}")
         print(f"  Start Capital: {start_capital:.2f}")
         print(f"  Strategy Ver:  {strategy_version}")
+        if overrides:
+            print(f"  Overrides:     {json.dumps(overrides)}")
     return 0
 
 
@@ -835,6 +838,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp_run.add_argument("experiment_id", help="Experiment ID")
     p_exp_run.add_argument("--date", help="Run date (YYYY-MM-DD)")
     p_exp_run.add_argument("--capital", type=float, help="Override start capital")
+    p_exp_run.add_argument("--overrides", help="JSON string of parameter overrides")
     p_exp_run.add_argument("--format", choices=["text", "json"], default="text")
     p_exp_run.set_defaults(func=cmd_experiment_run)
 
