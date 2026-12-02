@@ -339,9 +339,10 @@ class DailyTradingOrchestrator:
 
     def cmd_run(self, args: argparse.Namespace) -> int:
         """CLI command handler for backward compatibility with tests."""
+        from datetime import date as dt_date
         self.force = getattr(args, "force", False)
         if hasattr(args, "date") and args.date:
-            self.run_date = args.date
+            self.run_date = dt_date.fromisoformat(args.date) if isinstance(args.date, str) else args.date
         result = self.run()
         print()
         if result["status"] == "completed":
@@ -359,8 +360,10 @@ class DailyTradingOrchestrator:
 
 def cmd_run_daily(args: argparse.Namespace) -> int:
     """CLI command handler for trading run-daily."""
+    from datetime import date as dt_date
+    run_date = dt_date.fromisoformat(args.date) if args.date else dt_date.today()
     orchestrator = DailyTradingOrchestrator(
-        run_date=args.date,
+        run_date=run_date,
         force=args.force,
     )
     result = orchestrator.run()
