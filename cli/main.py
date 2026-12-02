@@ -7,6 +7,10 @@ Commands:
     trading paper status
     trading paper positions [--direction LONG|SHORT] [--status CLOSED]
     trading paper refresh [--date YYYY-MM-DD]
+    trading paper orders [--status PENDING]
+    trading paper trades [--symbol SYMBOL]
+    trading paper portfolio [--portfolio ID]
+    trading paper positions-db [--direction LONG|SHORT] [--status OPEN]
     trading backtest --start YYYY-MM-DD --end YYYY-MM-DD [--symbols A B ...]
     trading config show
     trading health
@@ -172,6 +176,197 @@ def cmd_paper_refresh(args: argparse.Namespace) -> int:
         })
     else:
         print("Paper positions refreshed.")
+    return 0
+
+
+def _get_db():
+    """Get the global database instance (or injected one in tests)."""
+    from data.db import get_db
+
+    return get_db()
+
+
+def _to_dict(row: object) -> dict:
+    """Convert a sqlite3.Row (or dict) to a plain dict."""
+    if isinstance(row, dict):
+        return dict(row)
+    return {key: row[key] for key in row.keys()}  # type: ignore[attr-defined]
+
+
+def _load_positions_from_db(
+    portfolio_id: str,
+    direction: str | None = None,
+    status: str | None = None,
+    symbol: str | None = None,
+) -> list[dict]:
+    """Load positions for a portfolio from the database."""
+    from data.db import PositionRepository
+
+    status_key = status.lower() if status else None
+    positions = PositionRepository(_get_db()).list(
+        portfolio_id=portfolio_id,
+        status=status_key,
+        symbol=symbol,
+    )
+    results = [_to_dict(p) for p in positions]
+    if direction:
+        results = [r for r in results if r.get("direction") == direction]
+    return results
+
+
+def _load_orders_from_db(portfolio_id: str, status: str | None = None) -> list[dict]:
+    """Load orders for a portfolio from the database."""
+    from data.db import OrderRepository
+
+    orders = OrderRepository(_get_db()).list(portfolio_id=portfolio_id, status=status)
+    return [_to_dict(o) for o in orders]
+
+
+def _load_transactions_from_db(portfolio_id: str, symbol: str | None = None) -> list[dict]:
+    """Load transactions for a portfolio from the database."""
+    from data.db import TransactionRepository
+
+    transactions = TransactionRepository(_get_db()).list(portfolio_id=portfolio_id, symbol=symbol)
+    return [_to_dict(t) for t in transactions]
+
+
+def _load_portfolio_summary(portfolio_id: str) -> dict:
+    """Load a portfolio summary from the database."""
+    from data.db import (
+        OrderRepository,
+        PortfolioRepository,
+        PortfolioSnapshotRepository,
+        PositionRepository,
+        TransactionRepository,
+    )
+
+    db = _get_db()
+    portfolio = PortfolioRepository(db).get(portfolio_id)
+    if portfolio is None:
+        return {}
+
+    positions = PositionRepository(db).list(portfolio_id=portfolio_id)
+    orders = OrderRepository(db).list(portfolio_id=portfolio_id)
+    transactions = TransactionRepository(db).list(portfolio_id=portfolio_id)
+    snapshots = PortfolioSnapshotRepository(db).list(portfolio_id=portfolio_id)
+
+    summary: dict = {
+        "portfolio_id": portfolio_id,
+        "portfolio": _to_dict(portfolio),
+        "positions": [_to_dict(p) for p in positions],
+        "orders": [_to_dict(o) for o in orders],
+        "transactions": [_to_dict(t) for t in transactions],
+        "snapshots": [_to_dict(s) for s in snapshots],
+    }
+    return summary
+
+
+def cmd_paper_positions_db(args: argparse.Namespace) -> int:
+    """List paper positions from the trading database."""
+    from data.db import PortfolioRepository
+
+    portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
+    db = _get_db()
+    portfolio = PortfolioRepository(db).get(portfolio_id)
+    if portfolio is None:
+        print(f"ERROR: portfolio {portfolio_id} not found", file=sys.stderr)
+        return 1
+
+    positions = _load_positions_from_db(
+        portfolio_id=portfolio_id,
+        direction=getattr(args, "direction", None),
+        status=getattr(args, "status", None),
+        symbol=getattr(args, "symbol", None),
+    )
+
+    if getattr(args, "format", "text") == "json":
+        _print_json({"portfolio": portfolio_id, "positions": positions})
+        return 0
+
+    if not positions:
+        print(f"No positions found for portfolio {portfolio_id}")
+        return 0
+
+    for p in positions:
+        status_value = "open" if not p.get("exit_date") else "closed"
+        print(
+            f"{str(p.get('id') or '-')[:8]:8s}  {p.get('symbol') or '-' :12s}  "
+            f"{p.get('direction') or '-':5s}  {status_value:8s}  "
+            f"entry_date={p.get('entry_date')} entry_price={p.get('entry_price')} "
+            f"stop={p.get('stop')} target={p.get('target')} shares={p.get('shares')}"
+        )
+    return 0
+
+
+def cmd_paper_orders(args: argparse.Namespace) -> int:
+    """List paper orders from the trading database."""
+    portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
+    orders = _load_orders_from_db(portfolio_id=portfolio_id, status=getattr(args, "status", None))
+
+    if getattr(args, "format", "text") == "json":
+        _print_json({"portfolio": portfolio_id, "orders": orders})
+        return 0
+
+    if not orders:
+        print(f"No orders found for portfolio {portfolio_id}")
+        return 0
+
+    for o in orders:
+        print(
+            f"{str(o.get('id') or '-')[:8]:8s}  {o.get('symbol') or '-':12s}  "
+            f"{o.get('direction') or '-':6s}  {o.get('status') or '-':10s}  "
+            f"entry={o.get('entry')} target={o.get('target')} shares={o.get('shares')}"
+        )
+    return 0
+
+
+def cmd_paper_trades(args: argparse.Namespace) -> int:
+    """List paper trade transactions from the trading database."""
+    portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
+    transactions = _load_transactions_from_db(
+        portfolio_id=portfolio_id,
+        symbol=getattr(args, "symbol", None),
+    )
+
+    if getattr(args, "format", "text") == "json":
+        _print_json({"portfolio": portfolio_id, "trades": transactions})
+        return 0
+
+    if not transactions:
+        print(f"No trades found for portfolio {portfolio_id}")
+        return 0
+
+    for t in transactions:
+        print(
+            f"{str(t.get('id') or '-')[:8]:8s}  {t.get('transaction_date')}  "
+            f"{t.get('transaction_type') or '-':8s}  {t.get('symbol') or '-':12s}  "
+            f"amount={t.get('amount')} qty={t.get('quantity')}"
+        )
+    return 0
+
+
+def cmd_paper_portfolio(args: argparse.Namespace) -> int:
+    """Show paper portfolio summary from the trading database."""
+    portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
+    summary = _load_portfolio_summary(portfolio_id)
+
+    if getattr(args, "format", "text") == "json":
+        _print_json(summary)
+        return 0
+
+    if not summary:
+        print(f"ERROR: portfolio {portfolio_id} not found", file=sys.stderr)
+        return 1
+
+    portfolio = summary.get("portfolio") or {}
+    print(f"Paper portfolio — {portfolio_id}")
+    print(f"  Name:            {portfolio.get('name', '-')}")
+    print(f"  Type:            {portfolio.get('type', '-')}")
+    print(f"  Initial capital: {portfolio.get('initial_capital', '-')}")
+    print(f"  Currency:        {portfolio.get('currency', '-')}")
+    print(f"  Positions:       {len(summary.get('positions') or [])}")
+    print(f"  Orders:          {len(summary.get('orders') or [])}")
+    print(f"  Trades:          {len(summary.get('transactions') or [])}")
     return 0
 
 
@@ -884,6 +1079,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_refresh.add_argument("--date", help="Refresh as of date (YYYY-MM-DD)")
     p_refresh.add_argument("--format", choices=["text", "json"], default="text")
     p_refresh.set_defaults(func=cmd_paper_refresh)
+
+    p_orders = paper_sub.add_parser("orders", help="List paper orders")
+    p_orders.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
+    p_orders.add_argument("--status", choices=["pending", "filled", "rejected", "cancelled", "open", "closed"])
+    p_orders.add_argument("--format", choices=["text", "json"], default="text")
+    p_orders.set_defaults(func=cmd_paper_orders)
+
+    p_trades = paper_sub.add_parser("trades", help="List paper trade transactions")
+    p_trades.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
+    p_trades.add_argument("--symbol")
+    p_trades.add_argument("--format", choices=["text", "json"], default="text")
+    p_trades.set_defaults(func=cmd_paper_trades)
+
+    p_portfolio = paper_sub.add_parser("portfolio", help="Show paper portfolio summary")
+    p_portfolio.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
+    p_portfolio.add_argument("--format", choices=["text", "json"], default="text")
+    p_portfolio.set_defaults(func=cmd_paper_portfolio)
+
+    p_positions_db = paper_sub.add_parser("positions-db", help="List paper positions from database")
+    p_positions_db.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
+    p_positions_db.add_argument("--direction", choices=["LONG", "SHORT"])
+    p_positions_db.add_argument("--status", choices=["open", "closed"])
+    p_positions_db.add_argument("--symbol")
+    p_positions_db.add_argument("--format", choices=["text", "json"], default="text")
+    p_positions_db.set_defaults(func=cmd_paper_positions_db)
 
     # backtest
     p_backtest = sub.add_parser("backtest", help="Run historical backtest")
