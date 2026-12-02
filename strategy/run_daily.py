@@ -337,6 +337,25 @@ class DailyTradingOrchestrator:
         """Get stage identifier string."""
         return f"{self.run_date}:{self.run_id}:{stage_enum.value}"
 
+    def cmd_run(self, args: argparse.Namespace) -> int:
+        """CLI command handler for backward compatibility with tests."""
+        self.force = getattr(args, "force", False)
+        if hasattr(args, "date") and args.date:
+            self.run_date = args.date
+        result = self.run()
+        print()
+        if result["status"] == "completed":
+            print(f"Run ID: {result['run_id']}")
+            print(f"Status: {result['status']}")
+            if result.get("last_completed_stage"):
+                print(f"Last completed stage: {result['last_completed_stage']}")
+            return 0
+        else:
+            print(f"Status: {result['status']}")
+            if result.get("error"):
+                print(f"Error: {result['error']}")
+            return 1
+
 
 def cmd_run_daily(args: argparse.Namespace) -> int:
     """CLI command handler for trading run-daily."""

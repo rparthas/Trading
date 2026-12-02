@@ -18,6 +18,11 @@ from scripts.scheduler_launchd import (
     get_venv_python,
     get_plist_path,
     get_log_dir,
+    load_last_run_info,
+    save_last_run_info,
+    detect_missed_run,
+    record_run,
+    get_missed_run_count,
 )
 
 
@@ -130,14 +135,18 @@ class TestPlistGeneration:
 class TestMissedRunDetection:
     """Tests for missed-run detection logic."""
 
-    def test_load_missing_state(self):
+    def test_load_missing_state(self, tmp_path, monkeypatch):
         """Missing state file returns empty info."""
+        # Override state directory to use temp path
+        monkeypatch.setattr("scripts.scheduler_launchd.STATE_DIR", tmp_path / "scheduler_state")
         info = load_last_run_info()
         assert info["last_run_date"] is None
         assert info.get("missed_runs", 0) == 0
 
-    def test_save_load_roundtrip(self, tmp_path):
+    def test_save_load_roundtrip(self, tmp_path, monkeypatch):
         """save_load roundtrip preserves data."""
+        # Override state directory to use temp path
+        monkeypatch.setattr("scripts.scheduler_launchd.STATE_DIR", tmp_path / "scheduler_state")
         test_info = {
             "last_run_date": date.today().isoformat(),
             "last_run_time": "2026-01-15T16:00:00",

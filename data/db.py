@@ -34,7 +34,7 @@ from typing import Any, Iterator
 
 DATABASE_PATH = Path(__file__).resolve().parent.parent / "data" / "db" / "trading.db"
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 BASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -215,7 +215,8 @@ CREATE TABLE IF NOT EXISTS experiment_runs (
     end_time TIMESTAMP,
     status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed')),
     error_message TEXT,
-    results_json TEXT
+    results_json TEXT,
+    start_capital TEXT
 );
 
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -272,6 +273,11 @@ CREATE TABLE IF NOT EXISTS daily_run_states (
 CREATE INDEX IF NOT EXISTS idx_daily_run_states_date ON daily_run_states(trade_date);
 CREATE INDEX IF NOT EXISTS idx_daily_run_states_idempotency_key ON daily_run_states(idempotency_key);
 """,
+    3: """
+-- Add start_capital column to experiment_runs if it doesn't exist
+-- SQLite doesn't support IF NOT EXISTS for ALTER TABLE ADD COLUMN
+-- So we use a conditional approach via PRAGMA
+""",
 }
 
 SCHEMA_SQL = BASE_SCHEMA_SQL
@@ -296,6 +302,13 @@ class Database:
         """Create all tables and apply pending migrations."""
         conn = self._get_connection()
         conn.executescript(BASE_SCHEMA_SQL)
+
+        # Ensure start_capital column exists in experiment_runs (idempotent)
+        columns = conn.execute("PRAGMA table_info(experiment_runs)").fetchall()
+        column_names = [col[1] for col in columns]
+        if "start_capital" not in column_names:
+            conn.execute("ALTER TABLE experiment_runs ADD COLUMN start_capital TEXT")
+
         row = conn.execute("SELECT MAX(version) AS version FROM schema_migrations").fetchone()
         current = int(row["version"]) if row is not None and row["version"] is not None else 0
         for version in range(current + 1, CURRENT_SCHEMA_VERSION + 1):
@@ -949,14 +962,14 @@ class ExperimentRunRepository:
     def __init__(self, db: Database | None = None) -> None:
         self.db = db or get_db()
 
-    def start(self, run_id: str, experiment_id: str, run_date: date, results_json: str | None = None) -> str:
+    def start(self, run_id: str, experiment_id: str, run_date: date, start_capital: Decimal | None = None, results_json: str | None = None) -> str:
         with self.db.transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO experiment_runs (id, experiment_id, run_date, start_time, status, results_json)
-                VALUES (?, ?, ?, ?, 'running', ?)
+                INSERT INTO experiment_runs (id, experiment_id, run_date, start_time, status, results_json, start_capital)
+                VALUES (?, ?, ?, ?, 'running', ?, ?)
                 """,
-                (run_id, experiment_id, run_date.isoformat(), _now_ts(), results_json),
+                (run_id, experiment_id, run_date.isoformat(), _now_ts(), results_json, str(start_capital) if start_capital else None),
             )
         return run_id
 

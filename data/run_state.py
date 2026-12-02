@@ -24,6 +24,10 @@ class StageStatus(str, Enum):
     FAILED = "failed"
 
 
+# Alias for backwards compatibility with tests
+Stage = StageStatus
+
+
 class DailyRunState(BaseModel):
     """State of a daily trading run, tracking per-stage progress."""
 
@@ -33,6 +37,7 @@ class DailyRunState(BaseModel):
         description="Unique identifier for this daily run",
     )
     trade_date: date = Field(
+        default_factory=date.today,
         description="The trade date this run is for",
     )
     stages: Dict[str, StageStatus] = Field(

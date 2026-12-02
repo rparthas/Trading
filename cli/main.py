@@ -1,14 +1,271 @@
+"""Trading Analyst Agent — unified CLI entry point.
+
+Commands:
+    trading init
+    trading scan [--date YYYY-MM-DD] [--verbose]
+    trading analyze SYMBOL [--date YYYY-MM-DD]
+    trading paper status
+    trading paper positions [--direction LONG|SHORT] [--status CLOSED]
+    trading paper refresh [--date YYYY-MM-DD]
+    trading backtest --start YYYY-MM-DD --end YYYY-MM-DD [--symbols A B ...]
+    trading config show
+    trading health
+    trading run-daily [--date YYYY-MM-DD] [--force]
+    trading performance [--portfolio ID] [--historical] [--json|--csv|--format text]
+    trading strategy-performance [--portfolio ID] [--version VER] [--json|--csv|--format text]
+    trading scheduler install|status|uninstall|run-now
+    trading experiment create|list|run|status|report|compare
+"""
+
+from __future__ import annotations
+
 import argparse
+import json
 import sys
+from datetime import date
+from pathlib import Path
 
-from data.performance import PortfolioPerformanceCalculator
-from data.portfolio import PortfolioAccount
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-def _print_json(data: dict) -> None:
-    import json
+
+def _print_json(obj: object) -> None:
+    if hasattr(obj, "model_dump"):
+        payload = json.loads(obj.model_dump_json())
+    else:
+        payload = obj
+    print(json.dumps(payload, indent=2, default=str))
+
+
+def _resolve_date(value: str | None) -> date:
+    if value:
+        return date.fromisoformat(value)
+    return date.today()
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    dirs = [
+        PROJECT_ROOT / "data" / "cache",
+        PROJECT_ROOT / "data" / "cache" / "audits",
+        PROJECT_ROOT / "data" / "journal",
+    ]
+    for d in dirs:
+        d.mkdir(parents=True, exist_ok=True)
+    if args.format == "json":
+        _print_json({"status": "initialized", "dirs": [str(d.relative_to(PROJECT_ROOT)) for d in dirs]})
+    else:
+        print("Trading Analyst Agent initialized.")
+        for d in dirs:
+            print(f"  + {d.relative_to(PROJECT_ROOT)}")
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    from strategy.scanner import _print_report, scan_universe
+
+    try:
+        scan_date = _resolve_date(args.date)
+        result = scan_universe(scan_date)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: scan failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        _print_json(result)
+    else:
+        _print_report(result, verbose=args.verbose)
+    return 0
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    from strategy.scanner import analyze_stock
+
+    try:
+        scan_date = _resolve_date(args.date)
+        analysis = analyze_stock(args.symbol, scan_date)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: analysis failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        _print_json(analysis)
+    else:
+        print(f"SYMBOL: {analysis.symbol} — {analysis.decision.value} ({analysis.scan_date})")
+        if analysis.rejection:
+            print(f"  Reason: {analysis.rejection.message}")
+        if analysis.trade_plan:
+            p = analysis.trade_plan
+            print(f"  Pattern: {p.pattern} | Entry: {p.entry:.2f} | Stop: {p.stop:.2f} | "
+                  f"Target: {p.target:.2f} | R:R {p.rr:.2f} | Shares: {p.shares}")
+    return 0
+
+
+def cmd_paper_status(args: argparse.Namespace) -> int:
+    from paper.journal import load_journal
+
+    journal = load_journal()
+    entries = journal.get("entries", [])
+
+    if args.format == "json":
+        _print_json({"total": len(entries), "entries": entries})
+        return 0
+
+    open_positions = [e for e in entries if e.get("status") == "OPEN"]
+    closed_positions = [e for e in entries if e.get("status") == "CLOSED"]
+    manual_entries = [e for e in entries if e.get("status") == "MANUAL"]
+
+    print(f"Paper trading status")
+    print(f"  Total entries:     {len(entries)}")
+    print(f"  Open positions:    {len(open_positions)}")
+    print(f"  Closed positions:  {len(closed_positions)}")
+    print(f"  Manual entries:    {len(manual_entries)}")
+    return 0
+
+
+def cmd_paper_positions(args: argparse.Namespace) -> int:
+    from paper.journal import load_journal
+
+    journal = load_journal()
+    entries = journal.get("entries", [])
+
+    if args.direction:
+        entries = [e for e in entries if e.get("direction") == args.direction]
+    if args.status:
+        entries = [e for e in entries if e.get("status") == args.status]
+
+    if args.format == "json":
+        _print_json({"total": len(entries), "entries": entries})
+        return 0
+
+    for e in entries:
+        mark = e.get("mark_price", "N/A")
+        pnl = e.get("pnl") or e.get("unrealized_pnl", "N/A")
+        print(
+            f"{e.get('id', '-')[:8]:8s}  {e.get('symbol', '-'):12s}  "
+            f"{e.get('direction', '-'):5s}  {e.get('status', '-'):8s}  "
+            f"entry={e.get('entry')}  mark={mark}  pnl={pnl}"
+        )
+    return 0
+
+
+def cmd_paper_refresh(args: argparse.Namespace) -> int:
+    from paper.journal import load_journal, save_journal
+    from paper.execution import process_next_session_open
+
+    journal = load_journal()
+    entries = journal.get("entries", [])
+    as_of = _resolve_date(args.date)
+
+    updated = process_next_session_open(entries, as_of=as_of)
+
+    journal["entries"] = updated
+    save_journal(journal)
+
+    if args.format == "json":
+        _print_json({
+            "status": "refreshed",
+            "paper_total": len(updated),
+            "open": len([e for e in updated if e.get("status") == "OPEN"]),
+            "closed": len([e for e in updated if e.get("status") == "CLOSED"]),
+            "manual": len([e for e in updated if e.get("status") == "MANUAL"]),
+        })
+    else:
+        print("Paper positions refreshed.")
+    return 0
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    from backtest.engine import run_backtest
+    from data.cache import load_ohlcv
+    from config.loader import load_strategy_config
+
+    try:
+        start = date.fromisoformat(args.start)
+        end = date.fromisoformat(args.end)
+    except ValueError as exc:
+        print(f"ERROR: invalid date: {exc}", file=sys.stderr)
+        return 2
+
+    symbols = args.symbols if args.symbols else None
+    cfg = load_strategy_config()
+
+    try:
+        result = run_backtest(symbols, start, end, cfg, loader=load_ohlcv)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: backtest failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        _print_json(result)
+    else:
+        from backtest.reports import print_summary
+        print_summary(result)
+    return 0
+
+
+def cmd_config_show(args: argparse.Namespace) -> int:
+    from config.loader import load_strategy_config
+    cfg = load_strategy_config()
+
+    if args.format == "json":
+        _print_json(cfg.model_dump())
+    else:
+        print(f"Strategy config (version: {cfg.version})")
+        for k, v in cfg.model_dump().items():
+            print(f"  {k}: {v}")
+    return 0
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    from data.db import get_db, get_db_path
+
+    checks = {"config": False, "db": False, "cache": False, "universe": False}
+
+    try:
+        from config.loader import load_strategy_config
+        load_strategy_config()
+        checks["config"] = True
+    except Exception as exc:  # noqa: BLE001
+        checks["config_error"] = str(exc)
+
+    try:
+        db = get_db()
+        db_path = get_db_path()
+        checks["db"] = True
+        checks["db_path"] = str(db_path)
+    except Exception as exc:  # noqa: BLE001
+        checks["db_error"] = str(exc)
+
+    try:
+        from data.cache import load_ohlcv
+        from data.universe import load_universe
+        load_universe()
+        checks["cache"] = True
+        checks["universe"] = True
+    except Exception as exc:  # noqa: BLE001
+        checks["cache_error"] = str(exc)
+
+    if args.format == "json":
+        _print_json(checks)
+    else:
+        print("System health check")
+        for k, v in checks.items():
+            if k.endswith("_error"):
+                print(f"  {k.replace('_error', '')}: ERROR - {v}")
+            else:
+                status = "OK" if v else "FAIL"
+                print(f"  {k}: {status}")
+    return 0 if checks.get("config") else 1
+
+
+# Performance reporting commands
+
+def _print_json_dict(data: dict) -> None:
     print(json.dumps(data, indent=2, default=str))
 
-def cmd_paper_performance(args: argparse.Namespace) -> int:
+
+def cmd_portfolio_performance(args: argparse.Namespace) -> int:
     """Generate a portfolio performance report.
 
     Metrics include initial capital, cash, long/short market value,
@@ -35,7 +292,7 @@ def cmd_paper_performance(args: argparse.Namespace) -> int:
         return 1
 
     if output_format == "json":
-        _print_json(calc.to_json(include_historical=include_historical))
+        _print_json_dict(calc.to_json(include_historical=include_historical))
         return 0
     if output_format == "csv":
         print(calc.to_csv(include_historical=include_historical))
@@ -66,3 +323,554 @@ def cmd_paper_performance(args: argparse.Namespace) -> int:
         dd = calc.max_drawdown()
         print(f"  Max drawdown:        {dd['max_drawdown']:.4f}")
     return 0
+
+
+def cmd_strategy_performance(args: argparse.Namespace) -> int:
+    """Generate a strategy-level performance attribution report.
+
+    Metrics include qualified signals, executed trades, rejected orders,
+    win rate, average win/loss, expectancy, profit factor, max drawdown,
+    avg holding period, avg R-multiple, consecutive wins/losses.
+    Segmented by pattern, direction, market regime, qualification gate,
+    holding period, and exit/rejection reason.
+    """
+    from data.strategy_performance import StrategyPerformanceAnalyzer
+
+    portfolio = getattr(args, "portfolio", None) or "primary-paper"
+    version = getattr(args, "version", None)
+
+    # Determine output format
+    output_format = getattr(args, "format", "text")
+    if getattr(args, "json", False):
+        output_format = "json"
+    elif getattr(args, "csv", False):
+        output_format = "csv"
+
+    try:
+        analyzer = StrategyPerformanceAnalyzer(portfolio_id=portfolio, strategy_version=version)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: failed to build strategy performance report: {exc}", file=sys.stderr)
+        return 1
+
+    if output_format == "json":
+        _print_json_dict(analyzer.to_json(portfolio_id=portfolio, strategy_version=version))
+        return 0
+    if output_format == "csv":
+        print(analyzer.to_csv(portfolio_id=portfolio, strategy_version=version))
+        return 0
+
+    # Text report
+    result = analyzer.analyze(portfolio_id=portfolio, strategy_version=version)
+    print(f"Strategy performance report — portfolio={portfolio}, version={version or 'latest'}")
+    print(f"  Sample size: {result.get('sample_size', 0)}")
+    print(f"  Low sample:  {result.get('low_sample', True)}")
+
+    overall = result.get("overall", {})
+    if "error" not in overall:
+        print(f"  Total trades:         {overall.get('total_trades', 0)}")
+        print(f"  Win rate:             {overall.get('win_rate', 0):.2%}")
+        print(f"  Avg win:              {overall.get('avg_win', 0):.2f}")
+        print(f"  Avg loss:             {overall.get('avg_loss', 0):.2f}")
+        print(f"  Expectancy:           {overall.get('expectancy', 0):.2f}")
+        print(f"  Profit factor:        {overall.get('profit_factor', 0):.2f}")
+        print(f"  Max drawdown:         {overall.get('max_drawdown', 0):.2f}")
+        print(f"  Avg holding period:   {overall.get('avg_holding_period_days', 0):.1f} days")
+        print(f"  Avg R-multiple:       {overall.get('avg_r_multiple', 0):.2f}")
+        print(f"  Max consecutive wins: {overall.get('max_consecutive_wins', 0)}")
+        print(f"  Max consecutive losses: {overall.get('max_consecutive_losses', 0)}")
+    else:
+        print(f"  Error: {overall.get('error')}")
+
+    # Direction breakdown
+    by_dir = result.get("by_direction", {})
+    if by_dir:
+        print("\nBy direction:")
+        for direction, metrics in by_dir.items():
+            if "error" not in metrics:
+                print(f"  {direction}: trades={metrics.get('total_trades',0)}, wr={metrics.get('win_rate',0):.2%}, exp={metrics.get('expectancy',0):.2f}")
+
+    # Pattern breakdown
+    by_pattern = result.get("by_pattern", {})
+    if by_pattern:
+        print("\nBy pattern:")
+        for pattern, metrics in by_pattern.items():
+            if "error" not in metrics:
+                print(f"  {pattern}: trades={metrics.get('total_trades',0)}, wr={metrics.get('win_rate',0):.2%}")
+
+    # Rejection breakdown
+    rejected = result.get("rejected_orders", {})
+    if rejected:
+        print(f"\nRejected orders: {rejected.get('total', 0)}")
+        for reason, count in rejected.get("by_reason", {}).items():
+            print(f"  {reason}: {count}")
+
+    return 0
+
+
+def cmd_run_daily(args: argparse.Namespace) -> int:
+    """Execute the daily trading workflow (run-daily)."""
+    from strategy.run_daily import cmd_run_daily
+    return cmd_run_daily(args)
+
+
+def cmd_scheduler(args: argparse.Namespace) -> int:
+    """Manage macOS launchd scheduler."""
+    from scripts.scheduler_launchd import main as scheduler_main
+    return scheduler_main(args)
+
+
+# Experiment commands
+
+def cmd_experiment_create(args: argparse.Namespace) -> int:
+    """Create a new experimental portfolio for strategy testing."""
+    from data.db import get_db, ExperimentDefinitionRepository, PortfolioRepository
+    from data.portfolio import PortfolioAccount
+    from decimal import Decimal
+    import uuid
+
+    name = args.name
+    description = args.description or ""
+    initial_capital = Decimal(str(args.capital))
+    strategy_version = args.version or "latest"
+    portfolio_id = args.portfolio or f"exp-{uuid.uuid4().hex[:8]}"
+
+    # Create portfolio if it doesn't exist
+    portfolio_repo = PortfolioRepository()
+    existing = portfolio_repo.get(portfolio_id)
+    if existing is None:
+        portfolio_repo.create(
+            portfolio_id=portfolio_id,
+            name=name,
+            type="experimental",
+            initial_capital=initial_capital,
+            currency="INR",
+        )
+
+    # Create experiment definition
+    exp_repo = ExperimentDefinitionRepository()
+    config_json = json.dumps({
+        "initial_capital": str(initial_capital),
+        "strategy_version": strategy_version,
+        "description": description,
+    })
+    exp_id = exp_repo.create(
+        experiment_id=str(uuid.uuid4()),
+        name=name,
+        description=description,
+        config_json=config_json,
+        base_strategy_version=strategy_version,
+    )
+
+    if args.format == "json":
+        _print_json({"experiment_id": exp_id, "portfolio_id": portfolio_id, "status": "created"})
+    else:
+        print(f"Experiment created:")
+        print(f"  Experiment ID: {exp_id}")
+        print(f"  Portfolio ID:  {portfolio_id}")
+        print(f"  Name:          {name}")
+        print(f"  Initial Capital: {initial_capital:.2f}")
+    return 0
+
+
+def cmd_experiment_list(args: argparse.Namespace) -> int:
+    """List all experimental portfolios."""
+    from data.db import get_db, ExperimentDefinitionRepository
+
+    exp_repo = ExperimentDefinitionRepository()
+    experiments = exp_repo.list()
+
+    # Convert rows to dicts
+    experiments = [dict(e) for e in experiments]
+
+    if args.format == "json":
+        _print_json(experiments)
+        return 0
+
+    if not experiments:
+        print("No experiments found.")
+        return 0
+
+    print(f"{'ID':<36} {'Name':<20} {'Description':<30} {'Strategy Version':<15} {'Active'}")
+    print("-" * 110)
+    for exp in experiments:
+        is_active = "Yes" if exp.get("is_active") else "No"
+        desc = (exp.get("description") or "")[:28]
+        print(f"{exp['id']:<36} {exp['name']:<20} {desc:<30} {exp.get('base_strategy_version', ''):<15} {is_active}")
+    return 0
+
+
+def cmd_experiment_run(args: argparse.Namespace) -> int:
+    """Run an experiment (backtest or live simulation)."""
+    from data.db import get_db, ExperimentDefinitionRepository, ExperimentRunRepository
+    from datetime import date
+    from decimal import Decimal
+    import uuid
+
+    exp_id = args.experiment_id
+    run_date = _resolve_date(args.date)
+    start_capital = Decimal(str(args.capital)) if args.capital else Decimal("500000.00")
+
+    exp_repo = ExperimentDefinitionRepository()
+    experiments = [dict(e) for e in exp_repo.list()]
+    exp = None
+    for e in experiments:
+        if e["id"] == exp_id:
+            exp = e
+            break
+
+    if not exp:
+        print(f"ERROR: Experiment {exp_id} not found", file=sys.stderr)
+        return 1
+
+    # Parse config
+    import json
+    config = json.loads(exp.get("config_json", "{}"))
+    strategy_version = config.get("strategy_version", exp.get("base_strategy_version", "latest"))
+
+    # Create experiment run
+    run_repo = ExperimentRunRepository()
+    run_id = run_repo.start(
+        run_id=str(uuid.uuid4()),
+        experiment_id=exp_id,
+        run_date=run_date,
+        start_capital=start_capital,
+    )
+
+    if args.format == "json":
+        _print_json({"run_id": run_id, "experiment_id": exp_id, "status": "started"})
+    else:
+        print(f"Experiment run started:")
+        print(f"  Run ID:        {run_id}")
+        print(f"  Experiment ID: {exp_id}")
+        print(f"  Run Date:      {run_date}")
+        print(f"  Start Capital: {start_capital:.2f}")
+        print(f"  Strategy Ver:  {strategy_version}")
+    return 0
+
+
+def cmd_experiment_status(args: argparse.Namespace) -> int:
+    """Check experiment run status."""
+    from data.db import get_db, ExperimentDefinitionRepository, ExperimentRunRepository
+
+    exp_id = args.experiment_id
+    run_id = args.run_id
+
+    run_repo = ExperimentRunRepository()
+
+    if run_id:
+        run = run_repo.get(run_id)
+        runs = [run] if run else []
+    else:
+        runs = run_repo.list(experiment_id=exp_id)
+
+    if args.format == "json":
+        _print_json([dict(r) for r in runs if r])
+        return 0
+
+    if not runs or not runs[0]:
+        print("No runs found.")
+        return 0
+
+    for run in runs:
+        print(f"Run ID:        {run['id']}")
+        print(f"Experiment ID: {run['experiment_id']}")
+        print(f"Run Date:      {run['run_date']}")
+        print(f"Status:        {run['status']}")
+        print(f"Start Capital: {run['start_capital']}")
+        print(f"Start Time:    {run['start_time']}")
+        print(f"End Time:      {run['end_time'] or 'N/A'}")
+        print(f"Error:         {run['error_message'] or 'N/A'}")
+        print("-" * 40)
+    return 0
+
+
+def cmd_experiment_report(args: argparse.Namespace) -> int:
+    """Generate experiment performance report."""
+    from data.db import get_db, ExperimentDefinitionRepository, ExperimentRunRepository
+    from data.performance import PortfolioPerformanceCalculator
+
+    exp_id = args.experiment_id
+    run_id = args.run_id
+
+    exp_repo = ExperimentDefinitionRepository()
+    run_repo = ExperimentRunRepository()
+
+    # Get experiment
+    experiments = [dict(e) for e in exp_repo.list()]
+    exp = None
+    for e in experiments:
+        if e["id"] == exp_id:
+            exp = e
+            break
+
+    if not exp:
+        print(f"ERROR: Experiment {exp_id} not found", file=sys.stderr)
+        return 1
+
+    # Get runs
+    if run_id:
+        runs = [run_repo.get(run_id)]
+    else:
+        runs = run_repo.list(experiment_id=exp_id)
+    runs = [dict(r) for r in runs if r]
+
+    if not runs:
+        print("No runs found for this experiment.")
+        return 0
+
+    # Generate report
+    import json
+    config = json.loads(exp.get("config_json", "{}"))
+    portfolio_id = config.get("portfolio_id", f"exp-{exp_id[:8]}")
+
+    if args.format == "json":
+        _print_json({
+            "experiment_id": exp_id,
+            "experiment_name": exp["name"],
+            "runs": runs,
+        })
+        return 0
+
+    print(f"Experiment Report — {exp['name']} ({exp_id})")
+    print(f"  Strategy Version: {exp.get('base_strategy_version', 'latest')}")
+    print(f"  Total Runs:       {len(runs)}")
+
+    for run in runs:
+        print(f"\n  Run: {run['id'][:8]}...")
+        print(f"    Date:       {run['run_date']}")
+        print(f"    Status:     {run['status']}")
+        start_cap = run.get('start_capital')
+        if start_cap:
+            print(f"    Start Cap:  {float(start_cap):.2f}")
+        if run.get("results_json"):
+            try:
+                results = json.loads(run["results_json"])
+                print(f"    End Cap:    {results.get('end_capital', 'N/A')}")
+                print(f"    Total P&L:  {results.get('total_pnl', 'N/A')}")
+                print(f"    P&L %:      {results.get('total_pnl_pct', 'N/A'):.2f}%")
+            except:
+                pass
+    return 0
+
+
+def cmd_experiment_compare(args: argparse.Namespace) -> int:
+    """Compare two experiments."""
+    from data.db import get_db, ExperimentDefinitionRepository, ExperimentRunRepository
+
+    exp_a = args.experiment_a
+    exp_b = args.experiment_b
+
+    exp_repo = ExperimentDefinitionRepository()
+
+    # Get both experiments
+    experiments = [dict(e) for e in exp_repo.list()]
+    exp_a_data = None
+    exp_b_data = None
+    for e in experiments:
+        if e["id"] == exp_a:
+            exp_a_data = e
+        elif e["id"] == exp_b:
+            exp_b_data = e
+
+    if not exp_a_data:
+        print(f"ERROR: Experiment {exp_a} not found", file=sys.stderr)
+        return 1
+    if not exp_b_data:
+        print(f"ERROR: Experiment {exp_b} not found", file=sys.stderr)
+        return 1
+
+    run_repo = ExperimentRunRepository()
+    runs_a = [dict(r) for r in run_repo.list(experiment_id=exp_a)]
+    runs_b = [dict(r) for r in run_repo.list(experiment_id=exp_b)]
+
+    if args.format == "json":
+        _print_json({
+            "experiment_a": {"id": exp_a, "name": exp_a_data["name"], "runs": runs_a},
+            "experiment_b": {"id": exp_b, "name": exp_b_data["name"], "runs": runs_b},
+        })
+        return 0
+
+    print(f"Experiment Comparison")
+    print(f"{'Metric':<25} {exp_a_data['name'][:20]:<22} {exp_b_data['name'][:20]:<22}")
+    print("-" * 70)
+    print(f"{'Experiment ID':<25} {exp_a[:20]:<22} {exp_b[:20]:<22}")
+    print(f"{'Strategy Version':<25} {exp_a_data.get('base_strategy_version', ''):<22} {exp_b_data.get('base_strategy_version', ''):<22}")
+    print(f"{'Total Runs':<25} {len(runs_a):<22} {len(runs_b):<22}")
+
+    # Calculate aggregate metrics for completed runs
+    for label, runs, exp_data in [("A", runs_a, exp_a_data), ("B", runs_b, exp_b_data)]:
+        completed = [r for r in runs if r and r["status"] == "completed"]
+        if completed:
+            import json
+            total_pnl = sum(json.loads(r.get("results_json", "{}")).get("total_pnl", 0) for r in completed)
+            print(f"{'Completed Runs P&L':<25} {total_pnl:<22.2f}")
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="trading", description="Trading Analyst Agent CLI")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="Initialize local data directories")
+    p_init.add_argument("--format", choices=["text", "json"], default="text")
+    p_init.set_defaults(func=cmd_init)
+
+    # scan
+    p_scan = sub.add_parser("scan", help="Scan the universe for trade setups")
+    p_scan.add_argument("--date", help="Scan date (YYYY-MM-DD)")
+    p_scan.add_argument("--verbose", "-v", action="store_true", help="Show funnel report")
+    p_scan.add_argument("--format", choices=["text", "json"], default="text")
+    p_scan.set_defaults(func=cmd_scan)
+
+    # analyze
+    p_analyze = sub.add_parser("analyze", help="Analyze a single symbol")
+    p_analyze.add_argument("symbol", help="NSE symbol, e.g. RELIANCE")
+    p_analyze.add_argument("--date", help="Scan date (YYYY-MM-DD)")
+    p_analyze.add_argument("--format", choices=["text", "json"], default="text")
+    p_analyze.set_defaults(func=cmd_analyze)
+
+    # paper trading
+    p_paper = sub.add_parser("paper", help="Paper-trading commands")
+    paper_sub = p_paper.add_subparsers(dest="paper_command", required=True)
+
+    p_status = paper_sub.add_parser("status", help="Paper-trading status")
+    p_status.add_argument("--format", choices=["text", "json"], default="text")
+    p_status.set_defaults(func=cmd_paper_status)
+
+    p_positions = paper_sub.add_parser("positions", help="List paper positions")
+    p_positions.add_argument("--direction", choices=["LONG", "SHORT"])
+    p_positions.add_argument("--status", choices=["OPEN", "CLOSED"], default=None)
+    p_positions.add_argument("--format", choices=["text", "json"], default="text")
+    p_positions.set_defaults(func=cmd_paper_positions)
+
+    p_refresh = paper_sub.add_parser("refresh", help="Refresh open paper positions")
+    p_refresh.add_argument("--date", help="Refresh as of date (YYYY-MM-DD)")
+    p_refresh.add_argument("--format", choices=["text", "json"], default="text")
+    p_refresh.set_defaults(func=cmd_paper_refresh)
+
+    # backtest
+    p_backtest = sub.add_parser("backtest", help="Run historical backtest")
+    p_backtest.add_argument("--start", required=True, help="Start date (YYYY-MM-DD)")
+    p_backtest.add_argument("--end", required=True, help="End date (YYYY-MM-DD)")
+    p_backtest.add_argument("--symbols", nargs="*", help="Optional symbol list (default: universe)")
+    p_backtest.add_argument("--format", choices=["text", "json"], default="text")
+    p_backtest.set_defaults(func=cmd_backtest)
+
+    # config
+    p_config = sub.add_parser("config", help="Configuration commands")
+    config_sub = p_config.add_subparsers(dest="config_command", required=True)
+    p_show = config_sub.add_parser("show", help="Print current strategy configuration")
+    p_show.add_argument("--format", choices=["text", "json"], default="text")
+    p_show.set_defaults(func=cmd_config_show)
+
+    # health
+    p_health = sub.add_parser("health", help="Show system health")
+    p_health.add_argument("--format", choices=["text", "json"], default="text")
+    p_health.set_defaults(func=cmd_health)
+
+    # run-daily
+    p_run = sub.add_parser("run-daily", help="Execute daily trading workflow")
+    p_run.add_argument("--date", help="Trade date (YYYY-MM-DD)")
+    p_run.add_argument("--force", action="store_true", help="Force re-execution of all stages")
+    p_run.set_defaults(func=cmd_run_daily)
+
+    # performance
+    p_perf = sub.add_parser("performance", help="Portfolio performance report")
+    p_perf.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
+    p_perf.add_argument("--historical", action="store_true", help="Include historical metrics")
+    p_perf.add_argument("--json", action="store_true", help="Output as JSON")
+    p_perf.add_argument("--csv", action="store_true", help="Output as CSV")
+    p_perf.add_argument("--format", choices=["text", "json", "csv"], default="text")
+    p_perf.set_defaults(func=cmd_portfolio_performance)
+
+    # strategy-performance
+    p_sp = sub.add_parser("strategy-performance", help="Strategy-level performance attribution")
+    p_sp.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
+    p_sp.add_argument("--version", help="Strategy version")
+    p_sp.add_argument("--json", action="store_true", help="Output as JSON")
+    p_sp.add_argument("--csv", action="store_true", help="Output as CSV")
+    p_sp.add_argument("--format", choices=["text", "json", "csv"], default="text")
+    p_sp.set_defaults(func=cmd_strategy_performance)
+
+    # scheduler
+    p_sched = sub.add_parser("scheduler", help="Manage macOS launchd scheduler")
+    sched_sub = p_sched.add_subparsers(dest="scheduler_command", required=True)
+
+    p_install = sched_sub.add_parser("install", help="Install launchd job")
+    p_install.add_argument("--hour", type=int, default=17, help="Hour to run (0-23)")
+    p_install.add_argument("--minute", type=int, default=0, help="Minute to run (0-59)")
+    p_install.set_defaults(func=cmd_scheduler)
+
+    p_status = sched_sub.add_parser("status", help="Check scheduler status")
+    p_status.set_defaults(func=cmd_scheduler)
+
+    p_uninstall = sched_sub.add_parser("uninstall", help="Uninstall launchd job")
+    p_uninstall.add_argument("--label", default="com.trading.run-daily", help="Launchd label")
+    p_uninstall.set_defaults(func=cmd_scheduler)
+
+    p_run_now = sched_sub.add_parser("run-now", help="Run daily workflow immediately")
+    p_run_now.set_defaults(func=cmd_scheduler)
+
+    # experiment
+    p_exp = sub.add_parser("experiment", help="Manage isolated experimental portfolios")
+    exp_sub = p_exp.add_subparsers(dest="experiment_command", required=True)
+
+    p_exp_create = exp_sub.add_parser("create", help="Create a new experimental portfolio")
+    p_exp_create.add_argument("name", help="Experiment name")
+    p_exp_create.add_argument("--description", help="Experiment description")
+    p_exp_create.add_argument("--capital", type=float, default=500000.0, help="Initial capital (default: 500000)")
+    p_exp_create.add_argument("--version", help="Strategy version (default: latest)")
+    p_exp_create.add_argument("--portfolio", help="Portfolio ID (auto-generated if not provided)")
+    p_exp_create.add_argument("--format", choices=["text", "json"], default="text")
+    p_exp_create.set_defaults(func=cmd_experiment_create)
+
+    p_exp_list = exp_sub.add_parser("list", help="List all experiments")
+    p_exp_list.add_argument("--format", choices=["text", "json"], default="text")
+    p_exp_list.set_defaults(func=cmd_experiment_list)
+
+    p_exp_run = exp_sub.add_parser("run", help="Run an experiment")
+    p_exp_run.add_argument("experiment_id", help="Experiment ID")
+    p_exp_run.add_argument("--date", help="Run date (YYYY-MM-DD)")
+    p_exp_run.add_argument("--capital", type=float, help="Override start capital")
+    p_exp_run.add_argument("--format", choices=["text", "json"], default="text")
+    p_exp_run.set_defaults(func=cmd_experiment_run)
+
+    p_exp_status = exp_sub.add_parser("status", help="Check experiment run status")
+    p_exp_status.add_argument("experiment_id", help="Experiment ID")
+    p_exp_status.add_argument("--run-id", help="Specific run ID")
+    p_exp_status.add_argument("--format", choices=["text", "json"], default="text")
+    p_exp_status.set_defaults(func=cmd_experiment_status)
+
+    p_exp_report = exp_sub.add_parser("report", help="Generate experiment performance report")
+    p_exp_report.add_argument("experiment_id", help="Experiment ID")
+    p_exp_report.add_argument("--run-id", help="Specific run ID")
+    p_exp_report.add_argument("--format", choices=["text", "json"], default="text")
+    p_exp_report.set_defaults(func=cmd_experiment_report)
+
+    p_exp_compare = exp_sub.add_parser("compare", help="Compare two experiments")
+    p_exp_compare.add_argument("experiment_a", help="First experiment ID")
+    p_exp_compare.add_argument("experiment_b", help="Second experiment ID")
+    p_exp_compare.add_argument("--format", choices=["text", "json"], default="text")
+    p_exp_compare.set_defaults(func=cmd_experiment_compare)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
