@@ -711,6 +711,83 @@ def cmd_experiment_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def cmd_diagnostics_daily(args: argparse.Namespace) -> int:
+    """Run daily scan diagnostics and persist evaluation evidence."""
+    from strategy.diagnostics import scan_funnel, format_funnel_report
+
+    scan_date = _resolve_date(args.date)
+    funnel = scan_funnel(scan_date)
+
+    report = format_funnel_report(funnel)
+    print(report)
+
+    if args.format == "json":
+        _print_json(funnel)
+    return 0
+
+
+def cmd_diagnostics_symbol(args: argparse.Namespace) -> int:
+    """Get diagnostics for a single symbol."""
+    from strategy.diagnostics import scan_funnel
+
+    scan_date = _resolve_date(args.date)
+    funnel = scan_funnel(scan_date, symbols=[args.symbol])
+
+    if args.format == "json":
+        _print_json(funnel)
+    else:
+        print(f"Diagnostics for {args.symbol} — {scan_date}")
+        print(f"  Stages: {funnel.get('stages', {})}")
+        misses = funnel.get("near_misses", [])
+        for m in misses:
+            print(f"  {m.get('symbol', '')}: {m.get('reason', '')}")
+    return 0
+
+
+def cmd_diagnostics_rejections(args: argparse.Namespace) -> int:
+    """List rejected signals/orders."""
+    from data.db import get_db, OrderRepository, ExecutionRepository
+
+    order_repo = OrderRepository()
+    orders = order_repo.list(status="rejected")
+
+    if args.format == "json":
+        _print_json([dict(o) for o in orders])
+        return 0
+
+    if not orders:
+        print("No rejected orders found.")
+        return 0
+
+    for o in orders:
+        print(f"Order: {o['id']} | Symbol: {o.get('symbol', '')} | Direction: {o.get('direction', '')} | Status: {o.get('status', '')}")
+    return 0
+
+
+def cmd_diagnostics_signals(args: argparse.Namespace) -> int:
+    """List signals for a given direction."""
+    from data.db import get_db, OrderRepository
+
+    order_repo = OrderRepository()
+    orders = order_repo.list()
+
+    signals = [o for o in orders if o.get("status") == "pending" and o.get("direction") == args.direction]
+
+    if args.format == "json":
+        _print_json([dict(s) for s in signals])
+        return 0
+
+    if not signals:
+        print(f"No {args.direction} signals found.")
+        return 0
+
+    for s in signals:
+        print(f"Signal: {s.get('id', '')} | Symbol: {s.get('symbol', '')} | Direction: {s.get('direction', '')}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trading", description="Trading Analyst Agent CLI")
     parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
@@ -859,6 +936,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp_compare.add_argument("experiment_b", help="Second experiment ID")
     p_exp_compare.add_argument("--format", choices=["text", "json"], default="text")
     p_exp_compare.set_defaults(func=cmd_experiment_compare)
+
+    # diagnostics
+    p_diag = sub.add_parser("diagnostics", help="Signal and rejection diagnostics")
+    diag_sub = p_diag.add_subparsers(dest="diagnostics_command", required=True)
+
+    p_diag_daily = diag_sub.add_parser("daily", help="Daily scan diagnostics")
+    p_diag_daily.add_argument("--date", help="Scan date (YYYY-MM-DD)")
+    p_diag_daily.add_argument("--format", choices=["text", "json"], default="text")
+    p_diag_daily.set_defaults(func=cmd_diagnostics_daily)
+
+    p_diag_symbol = diag_sub.add_parser("symbol", help="Diagnostics for a specific symbol")
+    p_diag_symbol.add_argument("symbol", help="Symbol to diagnose")
+    p_diag_symbol.add_argument("--date", help="Scan date (YYYY-MM-DD)")
+    p_diag_symbol.add_argument("--format", choices=["text", "json"], default="text")
+    p_diag_symbol.set_defaults(func=cmd_diagnostics_symbol)
+
+    p_diag_rejections = diag_sub.add_parser("rejections", help="List rejected signals/orders")
+    p_diag_rejections.add_argument("--format", choices=["text", "json"], default="text")
+    p_diag_rejections.set_defaults(func=cmd_diagnostics_rejections)
+
+    p_diag_signals = diag_sub.add_parser("signals", help="List signals by direction")
+    p_diag_signals.add_argument("--direction", choices=["LONG", "SHORT"], required=True)
+    p_diag_signals.add_argument("--format", choices=["text", "json"], default="text")
+    p_diag_signals.set_defaults(func=cmd_diagnostics_signals)
 
     return parser
 
