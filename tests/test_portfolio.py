@@ -17,15 +17,15 @@ from data.portfolio import PortfolioAccount, AccountingError
 def clean_db():
     """Create a fresh database for each test."""
     import data.db as db_module
-    
+    from data.db import DATABASE_PATH
+
     # Reset the global database instance
     db_module._db = None
-    
+
     # Delete any existing database file
-    db_path = '/Users/rparthas/git/Trading/data/db/trading.db'
-    if os.path.exists(db_path):
-        os.remove(db_path)
-    
+    if DATABASE_PATH.exists():
+        DATABASE_PATH.unlink()
+
     db = db_module.get_db()
     db.init_schema()
     yield db
