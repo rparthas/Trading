@@ -105,19 +105,23 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _entry_status(entry: dict) -> str:
+    """Normalize a journal entry status (journal uses lowercase values)."""
+    return str(entry.get("status", "")).lower()
+
+
 def cmd_paper_status(args: argparse.Namespace) -> int:
     from paper.journal import load_journal
 
-    journal = load_journal()
-    entries = journal.get("entries", [])
+    entries = load_journal()
 
     if args.format == "json":
         _print_json({"total": len(entries), "entries": entries})
         return 0
 
-    open_positions = [e for e in entries if e.get("status") == "OPEN"]
-    closed_positions = [e for e in entries if e.get("status") == "CLOSED"]
-    manual_entries = [e for e in entries if e.get("status") == "MANUAL"]
+    open_positions = [e for e in entries if _entry_status(e) == "open"]
+    closed_positions = [e for e in entries if _entry_status(e) == "closed"]
+    manual_entries = [e for e in entries if e.get("type") == "manual"]
 
     print(f"Paper trading status")
     print(f"  Total entries:     {len(entries)}")
@@ -130,13 +134,13 @@ def cmd_paper_status(args: argparse.Namespace) -> int:
 def cmd_paper_positions(args: argparse.Namespace) -> int:
     from paper.journal import load_journal
 
-    journal = load_journal()
-    entries = journal.get("entries", [])
+    entries = load_journal()
 
     if args.direction:
         entries = [e for e in entries if e.get("direction") == args.direction]
     if args.status:
-        entries = [e for e in entries if e.get("status") == args.status]
+        wanted = args.status.lower()
+        entries = [e for e in entries if _entry_status(e) == wanted]
 
     if args.format == "json":
         _print_json({"total": len(entries), "entries": entries})
@@ -154,25 +158,21 @@ def cmd_paper_positions(args: argparse.Namespace) -> int:
 
 
 def cmd_paper_refresh(args: argparse.Namespace) -> int:
-    from paper.journal import load_journal, save_journal
-    from paper.execution import process_next_session_open
+    from paper.journal import load_journal
+    from paper.positions import refresh_paper_entries
 
-    journal = load_journal()
-    entries = journal.get("entries", [])
+    entries = load_journal()
     as_of = _resolve_date(args.date)
 
-    updated = process_next_session_open(entries, as_of=as_of)
-
-    journal["entries"] = updated
-    save_journal(journal)
+    updated = refresh_paper_entries(entries, as_of=as_of)
 
     if args.format == "json":
         _print_json({
             "status": "refreshed",
             "paper_total": len(updated),
-            "open": len([e for e in updated if e.get("status") == "OPEN"]),
-            "closed": len([e for e in updated if e.get("status") == "CLOSED"]),
-            "manual": len([e for e in updated if e.get("status") == "MANUAL"]),
+            "open": len([e for e in updated if _entry_status(e) == "open"]),
+            "closed": len([e for e in updated if _entry_status(e) == "closed"]),
+            "manual": len([e for e in updated if e.get("type") == "manual"]),
         })
     else:
         print("Paper positions refreshed.")
@@ -372,8 +372,9 @@ def cmd_paper_portfolio(args: argparse.Namespace) -> int:
 
 def cmd_backtest(args: argparse.Namespace) -> int:
     from backtest.engine import run_backtest
-    from data.cache import load_ohlcv
     from config.loader import load_strategy_config
+    from data.loader import load_ohlcv
+    from data.universe import load_universe
 
     try:
         start = date.fromisoformat(args.start)
@@ -382,11 +383,11 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         print(f"ERROR: invalid date: {exc}", file=sys.stderr)
         return 2
 
-    symbols = args.symbols if args.symbols else None
+    symbols = args.symbols or load_universe().to_nse_symbols()
     cfg = load_strategy_config()
 
     try:
-        result = run_backtest(symbols, start, end, cfg, loader=load_ohlcv)
+        result = run_backtest(symbols, start, end, cfg.model_dump(), loader=load_ohlcv)
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: backtest failed: {exc}", file=sys.stderr)
         return 1
@@ -413,7 +414,7 @@ def cmd_config_show(args: argparse.Namespace) -> int:
 
 
 def cmd_health(args: argparse.Namespace) -> int:
-    from data.db import get_db, get_db_path
+    from data.db import get_db
 
     checks = {"config": False, "db": False, "cache": False, "universe": False}
 
@@ -426,20 +427,27 @@ def cmd_health(args: argparse.Namespace) -> int:
 
     try:
         db = get_db()
-        db_path = get_db_path()
         checks["db"] = True
-        checks["db_path"] = str(db_path)
+        checks["db_path"] = str(db.path)
     except Exception as exc:  # noqa: BLE001
         checks["db_error"] = str(exc)
 
     try:
-        from data.cache import load_ohlcv
-        from data.universe import load_universe
-        load_universe()
+        from config.settings import get_settings
+        from data.cache import OHLCVCache
+
+        OHLCVCache(get_settings().market_data.cache_dir)
         checks["cache"] = True
-        checks["universe"] = True
     except Exception as exc:  # noqa: BLE001
         checks["cache_error"] = str(exc)
+
+    try:
+        from data.universe import load_universe
+
+        load_universe()
+        checks["universe"] = True
+    except Exception as exc:  # noqa: BLE001
+        checks["universe_error"] = str(exc)
 
     if args.format == "json":
         _print_json(checks)

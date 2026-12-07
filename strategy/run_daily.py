@@ -22,10 +22,12 @@ from data.db import get_db, Database
 from data.run_state import DailyRunState, RunStateRepository, StageStatus
 from data.portfolio import PortfolioRepository
 from data.db import OrderRepository, ExecutionRepository
+from strategy.stages.sync_nifty100_universe import sync_nifty100_universe
 
 
 class Stage(Enum):
     """Stages of the daily trading execution."""
+    SYNC_UNIVERSE = "sync_universe"
     SCAN = "scan"
     ANALYZE = "analyze"
     PLAN = "plan"
@@ -129,6 +131,35 @@ class DailyTradingOrchestrator:
             stage_status == StageStatus.COMPLETED
             and state.idempotency_key is not None
         )
+
+    def _run_sync_universe_stage(self) -> bool:
+        """Run the universe sync stage. Returns True if completed successfully."""
+        if self._is_stage_done(Stage.SYNC_UNIVERSE.value) and not self.force:
+            print(f"Stage {Stage.SYNC_UNIVERSE.value}: Already completed (skipping).")
+            return True
+
+        print(f"Stage {Stage.SYNC_UNIVERSE.value}: Synchronizing NIFTY 100 universe...")
+        self._set_stage_status(Stage.SYNC_UNIVERSE.value, "in-progress")
+        try:
+            result = sync_nifty100_universe(self.run_date)
+            print(
+                f"Stage {Stage.SYNC_UNIVERSE.value} complete. "
+                f"Source: {result.get('source')}, "
+                f"Before: {result.get('total_before')}, "
+                f"After: {result.get('total_after')}, "
+                f"Added: {len(result.get('added', []))}"
+            )
+            if result.get('added'):
+                print(f"  New symbols: {', '.join(result['added'])}")
+            for err in result.get('errors', []):
+                print(f"  {err}")
+            self._set_stage_status(Stage.SYNC_UNIVERSE.value, "completed")
+            return True
+        except Exception as e:
+            self.error_message = f"Sync universe stage failed: {e}"
+            print(f"Stage {Stage.SYNC_UNIVERSE.value} failed: {e}")
+            self._set_stage_status(Stage.SYNC_UNIVERSE.value, "failed", str(e))
+            return False
 
     def _run_scan_stage(self) -> bool:
         """Run the scan stage. Returns True if completed successfully."""
@@ -285,6 +316,7 @@ class DailyTradingOrchestrator:
             state = self._initialize_run()
 
             stages = [
+                (Stage.SYNC_UNIVERSE, self._run_sync_universe_stage),
                 (Stage.SCAN, self._run_scan_stage),
                 (Stage.ANALYZE, self._run_analyze_stage),
                 (Stage.PLAN, self._run_plan_stage),

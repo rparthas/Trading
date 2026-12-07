@@ -1,7 +1,7 @@
 name: NIFTY 100
 type: nifty100
 version: 1.0.0
-snapshot_date: 2025-01-01
-symbol_count: 101
-source: "NSE India (https://www.nseindia.com/market-data/live-equity-market)"
-description: "NIFTY 100 universe constituents as of 2025-01-01. Note: Membership changes periodically per NSE rebalancing. For historical backtesting, use appropriate version with matching snapshot_date."
+snapshot_date: 2026-12-07
+symbol_count: 100
+source: "NSE Indices (https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv)"
+description: "NIFTY 100 universe constituents as of 2026-12-07, sourced from the official NSE Indices constituent CSV. Membership changes periodically per NSE rebalancing; regenerate from the source URL when the index is rebalanced."
