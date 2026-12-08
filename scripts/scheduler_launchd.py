@@ -51,11 +51,17 @@ def get_cli_entry() -> Path:
 
 
 def get_venv_python() -> Path:
-    """Return the project venv Python executable path.
+    """Return the project Python executable path.
 
-    Uses the .venv directory at project root.
+    Prefers .venv/bin/python; falls back to sys.executable or "python3".
     """
-    return get_project_root() / ".venv" / "bin" / "python"
+    venv_python = get_project_root() / ".venv" / "bin" / "python"
+    if venv_python.exists():
+        return venv_python
+    import sys
+    if sys.executable and Path(sys.executable).exists():
+        return Path(sys.executable)
+    return Path("python3")
 
 
 def get_plist_path(label: str | None = None) -> Path:
