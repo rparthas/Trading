@@ -1170,7 +1170,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.set_defaults(func=cmd_scheduler)
 
     p_uninstall = sched_sub.add_parser("uninstall", help="Uninstall launchd job")
-    p_uninstall.add_argument("--label", default="com.trading.run-daily", help="Launchd label")
+    p_uninstall.add_argument("--label", default="com.tradinganalyst.scheduler", help="Launchd label")
     p_uninstall.set_defaults(func=cmd_scheduler)
 
     p_run_now = sched_sub.add_parser("run-now", help="Run daily workflow immediately")

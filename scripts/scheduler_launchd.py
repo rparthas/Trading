@@ -421,6 +421,38 @@ def main(args=None) -> int:
     """CLI entry point for scheduler commands: install, status, uninstall, run-now."""
     import argparse
 
+    # Handle argparse.Namespace input (from cli.main dispatch)
+    if args is not None and not isinstance(args, list):
+        # Extract command and options from namespace
+        cmd = getattr(args, "scheduler_command", None)
+        if cmd is None:
+            cmd = getattr(args, "command", None)
+        if cmd is None:
+            print("ERROR: no command specified", file=sys.stderr)
+            return 1
+        if cmd == "install":
+            hour = getattr(args, "hour", DEFAULT_HOUR)
+            minute = getattr(args, "minute", DEFAULT_MINUTE)
+            ok = install(hour=hour, minute=minute)
+            return 0 if ok else 1
+        elif cmd == "status":
+            info = status()
+            if info.get("installed"):
+                print(f"Scheduler installed: {info.get('label')}")
+            else:
+                print("Scheduler not installed")
+            return 0
+        elif cmd == "uninstall":
+            label = getattr(args, "label", LAUNCHD_LABEL)
+            ok = uninstall(label=label)
+            if ok:
+                print("Scheduler uninstalled")
+            return 0
+        elif cmd == "run-now":
+            return run_now()
+        return 0
+
+    # Parse list input
     parser = argparse.ArgumentParser(prog="trading scheduler")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -434,10 +466,7 @@ def main(args=None) -> int:
 
     p_run_now = sub.add_parser("run-now", help="Run daily workflow immediately")
 
-    if args is not None:
-        parsed = parser.parse_args(args)
-    else:
-        parsed = parser.parse_args()
+    parsed = parser.parse_args(args)
 
     if parsed.command == "install":
         ok = install(hour=parsed.hour, minute=parsed.minute)
@@ -455,7 +484,6 @@ def main(args=None) -> int:
             print("Scheduler uninstalled")
         return 0
     elif parsed.command == "run-now":
-        result = run_now()
-        return result
+        return run_now()
 
     return 0
