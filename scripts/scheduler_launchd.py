@@ -118,7 +118,7 @@ def build_plist_dict(
         "StandardOutPath": str(log_dir / "scheduler.out.log"),
         "StandardErrorPath": str(log_dir / "scheduler.err.log"),
         "ThrottleInterval": throttle_interval,
-        "RunAtLoad": False,
+        "RunAtLoad": True,
         "KeepAlive": False,
         "AbandonProcessGroup": False,
     }
@@ -415,3 +415,47 @@ def get_missed_run_count() -> int:
     """Return the number of detected missed runs."""
     info = load_last_run_info()
     return info.get("missed_runs", 0)
+
+
+def main(args=None) -> int:
+    """CLI entry point for scheduler commands: install, status, uninstall, run-now."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="trading scheduler")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_install = sub.add_parser("install", help="Install launchd job")
+    p_install.add_argument("--hour", type=int, default=DEFAULT_HOUR, help="Hour to run (0-23)")
+    p_install.add_argument("--minute", type=int, default=DEFAULT_MINUTE, help="Minute to run (0-59)")
+
+    p_status = sub.add_parser("status", help="Check scheduler status")
+
+    p_uninstall = sub.add_parser("uninstall", help="Uninstall launchd job")
+
+    p_run_now = sub.add_parser("run-now", help="Run daily workflow immediately")
+
+    if args is not None:
+        parsed = parser.parse_args(args)
+    else:
+        parsed = parser.parse_args()
+
+    if parsed.command == "install":
+        ok = install(hour=parsed.hour, minute=parsed.minute)
+        return 0 if ok else 1
+    elif parsed.command == "status":
+        info = status()
+        if info.get("installed"):
+            print(f"Scheduler installed: {info.get('label')}")
+        else:
+            print("Scheduler not installed")
+        return 0
+    elif parsed.command == "uninstall":
+        ok = uninstall()
+        if ok:
+            print("Scheduler uninstalled")
+        return 0
+    elif parsed.command == "run-now":
+        result = run_now()
+        return result
+
+    return 0
