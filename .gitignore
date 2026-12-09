@@ -26,6 +26,7 @@ config/settings.local.yaml
 
 # Data cache
 data/cache/
+data/journal/
 *.parquet
 *.sqlite
 

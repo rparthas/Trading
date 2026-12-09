@@ -32,6 +32,7 @@ def fetch_missing_market_data(
     symbols: list[str] | None = None,
     cfg: dict | None = None,
     use_cache: bool = True,
+    loader=None,
 ) -> dict[str, Any]:
     """Fetch missing OHLCV data for the universe up to *session_date*.
 
@@ -65,7 +66,7 @@ def fetch_missing_market_data(
     lookback = cfg.get("timeframe", {}).get("lookback_months", 12)
     start = _lookback_start(session_date, lookback)
 
-    loader = get_loader(use_cache=use_cache)
+    loader = loader or get_loader(use_cache=use_cache)
 
     fetched: list[str] = []
     errors: list[tuple[str, str]] = []

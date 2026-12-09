@@ -46,9 +46,15 @@ def generate_daily_report(
     summary = _build_summary(session_date, stage_results, cfg)
     report_path = _write_report(session_date, summary)
 
+    try:
+        display_path = str(report_path.relative_to(PROJECT_ROOT))
+    except ValueError:
+        # Report directory may be redirected outside the project (e.g. in tests).
+        display_path = str(report_path)
+
     return {
         "session_date": session_date.isoformat(),
-        "report_path": str(report_path.relative_to(PROJECT_ROOT)),
+        "report_path": display_path,
         "summary": summary,
     }
 
@@ -87,11 +93,12 @@ def _build_summary(
         "data_quality_issues": len(s3.get("data_quality_issues", [])),
     }
 
-    # Stage 4: pending orders
+    # Stage 4: pending orders (evaluated + filled)
     s4 = stage_results.get("stage4_evaluate_pending_orders", {})
     summary["stages"]["4_pending_orders"] = {
         "evaluated": s4.get("evaluated", 0),
         "cancelled": sum(1 for o in s4.get("pending_orders", []) if o.get("action") == "cancel"),
+        "filled": len(s4.get("filled", [])),
         "kept": sum(1 for o in s4.get("pending_orders", []) if o.get("action") == "keep"),
     }
 
@@ -138,6 +145,14 @@ def _build_summary(
     summary["stages"]["10_paper_orders"] = {
         "generated": s10.get("generated_count", 0),
         "next_session_open": s10.get("next_session_open"),
+        "orders": s10.get("orders", []),
+    }
+
+    # Trading activity: fills this session + orders queued for next session.
+    summary["trading_activity"] = {
+        "filled": s4.get("filled", []),
+        "trades": s4.get("transactions", []),
+        "orders_generated": s10.get("orders", []),
     }
 
     # Stage 11: persist

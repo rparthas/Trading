@@ -18,7 +18,7 @@ def _next_session_open(session_date: date) -> date:
     candidate = session_date + timedelta(days=1)
     # Skip weekends (naive approximation of NSE holidays).
     while candidate.weekday() >= 5:
-        candidate = candidate - timedelta(days=1)
+        candidate = candidate + timedelta(days=1)
     return candidate
 
 

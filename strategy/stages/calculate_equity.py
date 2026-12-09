@@ -12,6 +12,7 @@ from datetime import date
 from typing import Any
 
 from data.db import get_db, PortfolioRepository, PositionRepository, PortfolioSnapshotRepository
+from config import load_strategy
 
 
 def calculate_portfolio_equity(
@@ -59,22 +60,23 @@ def calculate_portfolio_equity(
 
     # Latest snapshot for this portfolio
     try:
-        latest_snap = snap_repo.list(portfolio_id=selected_id)[-1]
+        snaps = snap_repo.list(portfolio_id=selected_id)
+        latest_snap = dict(snaps[-1]) if snaps else {}
     except Exception:
-        latest_snap = None
+        latest_snap = {}
 
     result = {}
 
     for p in portfolios:
         pid = p["id"]
-        name = p.get("name", "")
+        name = p["name"] or ""
         snapshot = latest_snap if latest_snap else {}
-        cash = float(snapshot.get("cash", 0))
-        long_mv = float(snapshot.get("long_market_value", 0))
-        short_mv = float(snapshot.get("short_market_value", 0))
-        realized = float(snapshot.get("realized_pnl", 0))
-        unrealized = float(snapshot.get("unrealized_pnl", 0))
-        txn_cost = float(snapshot.get("transaction_costs", 0))
+        cash = float(snapshot.get("cash", 0) or 0)
+        long_mv = float(snapshot.get("long_market_value", 0) or 0)
+        short_mv = float(snapshot.get("short_market_value", 0) or 0)
+        realized = float(snapshot.get("realized_pnl", 0) or 0)
+        unrealized = float(snapshot.get("unrealized_pnl", 0) or 0)
+        txn_cost = float(snapshot.get("transaction_costs", 0) or 0)
         gross = long_mv + short_mv
         net = long_mv - short_mv
         total_equity = cash + gross

@@ -35,7 +35,14 @@ def analyze_stock(
     cfg = cfg or load_strategy()
     lookback = cfg.get("timeframe", {}).get("lookback_months", 12)
     start = lookback_start(scan_date, lookback)
-    load_fn = loader or load_ohlcv
+    if loader is None:
+        load_fn = load_ohlcv
+    elif callable(loader):
+        load_fn = loader
+    else:
+        # Support loader instances (e.g. ``get_loader()``) as well as
+        # plain callables.
+        load_fn = loader.load_ohlcv
 
     try:
         df = load_fn(symbol, start, scan_date)

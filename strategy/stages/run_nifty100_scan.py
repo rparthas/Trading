@@ -15,6 +15,9 @@ def run_nifty100_scan(
     session_date: date,
     *,
     cfg: dict | None = None,
+    symbols: list[str] | None = None,
+    loader=None,
+    write_audit: bool = True,
 ) -> dict:
     """Run the strategy scan over the NIFTY 100 universe for *session_date*.
 
@@ -39,7 +42,13 @@ def run_nifty100_scan(
         }``
     """
     cfg = cfg or load_strategy()
-    result = scan_universe(session_date, cfg=cfg)
+    result = scan_universe(
+        session_date,
+        cfg=cfg,
+        symbols=symbols,
+        loader=loader,
+        write_audit=write_audit,
+    )
     return {
         "session_date": session_date,
         "scan_result": result,

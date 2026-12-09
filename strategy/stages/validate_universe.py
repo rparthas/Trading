@@ -21,6 +21,7 @@ def validate_universe(
     *,
     symbols: list[str] | None = None,
     cfg: dict | None = None,
+    loader=None,
 ) -> dict[str, Any]:
     """Validate that the universe has adequate data for the session.
 
@@ -49,7 +50,7 @@ def validate_universe(
     cfg = cfg or load_strategy()
     symbols = symbols or load_universe()
 
-    loader = get_loader()
+    loader = loader or get_loader()
     lookback_cfg = cfg.get("timeframe", {}).get("lookback_months", 12)
     # Use a short lookback to just check availability
     start = _session_start(session_date, lookback_cfg)
