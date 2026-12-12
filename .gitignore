@@ -44,4 +44,7 @@ backtest/output/
 *.png
 !docs/**/*.png
 
+# Logs
+*.log*
+
 

@@ -127,6 +127,7 @@ def build_plist_dict(
         "RunAtLoad": True,
         "KeepAlive": False,
         "AbandonProcessGroup": False,
+        "ExitTimeout": 3600,
     }
     return plist
 
