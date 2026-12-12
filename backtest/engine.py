@@ -30,12 +30,42 @@ class BacktestTrade:
     exit_reason: str
     holding_days: int
 
+    def to_dict(self) -> dict:
+        """Convert to a JSON-serializable dict."""
+        return {
+            "symbol": self.symbol,
+            "direction": self.direction,
+            "pattern": self.pattern,
+            "entry_date": self.entry_date.isoformat() if hasattr(self.entry_date, "isoformat") else str(self.entry_date),
+            "exit_date": self.exit_date.isoformat() if hasattr(self.exit_date, "isoformat") else str(self.exit_date),
+            "entry_price": self.entry_price,
+            "exit_price": self.exit_price,
+            "stop": self.stop,
+            "target": self.target,
+            "shares": self.shares,
+            "pnl": self.pnl,
+            "pnl_pct": self.pnl_pct,
+            "exit_reason": self.exit_reason,
+            "holding_days": self.holding_days,
+        }
+
 
 @dataclass
 class BacktestResult:
     trades: list[BacktestTrade] = field(default_factory=list)
     equity_curve: pd.Series = field(default_factory=pd.Series)
     initial_capital: float = 0.0
+
+    def to_dict(self) -> dict:
+        """Convert to a JSON-serializable dict."""
+        return {
+            "trades": [t.to_dict() for t in self.trades],
+            "equity_curve": {
+                "dates": [str(d) for d in self.equity_curve.index],
+                "values": [float(v) for v in self.equity_curve.tolist()],
+            },
+            "initial_capital": self.initial_capital,
+        }
 
 
 def run_backtest(

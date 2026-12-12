@@ -58,7 +58,7 @@ trading paper positions           List paper positions
   --status OPEN|CLOSED            Filter by status
 trading paper refresh [--date]    Refresh open paper positions
 trading backtest --start YYYY-MM-DD --end YYYY-MM-DD [--symbols A B ...] Run historical backtest
-trading paper performance [--portfolio NAME] [--json] [--csv] [--historical] — Generate portfolio performance report with all metrics
+trading performance [--portfolio NAME] [--json] [--csv] [--historical] — Generate portfolio performance report with all metrics
 trading config show               Print current strategy configuration
 trading health                    Show system health
 ```
@@ -108,13 +108,7 @@ trading config show
 trading health
 ```
 
-Family launcher (same Mac, no terminal)
-
-Double-click **`scripts/Launch Trading Analyst.command`**. The first run may take a minute while dependencies install; after that it opens the app in your browser.
-
-- Drag the `.command` file to the Desktop or Dock if you want a shortcut.
-- Use **`scripts/Stop Trading Analyst.command`** to quit if the browser tab is closed but the app is still running.
-- Put LLM settings in `.env` in the project folder once for AI explanations (optional; template fallback works without them):
+Set LLM settings in `.env` in the project folder once for AI explanations (optional; template fallback works without them):
   - `OPENAI_API_KEY` — API key for OpenAI or any OpenAI-compatible provider
   - `OPENAI_BASE_URL` — optional base URL (e.g. `http://localhost:11434/v1` for Ollama, or a proxy/gateway); alias: `OPENAI_API_BASE`
   - `OPENAI_MODEL` — optional model name (default `gpt-4o-mini`)

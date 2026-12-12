@@ -112,6 +112,9 @@ def evaluate_new_positions(
             reason=reason or "same_session_exit",
             exit_date=bar_date,
         )
+        # Update entries so subsequent closes in the same run see
+        # the earlier closures (prevents losing earlier exits).
+        entries = updated_entries
         exited.append(
             {
                 "symbol": symbol,

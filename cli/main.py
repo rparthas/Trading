@@ -383,16 +383,26 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         print(f"ERROR: invalid date: {exc}", file=sys.stderr)
         return 2
 
+    if end < start:
+        print(f"ERROR: end date {end} is before start date {start}", file=sys.stderr)
+        return 2
+
     symbols = args.symbols or load_universe().to_nse_symbols()
-    cfg = load_strategy_config()
+    # Pass the full strategy config (includes patterns, gates, risk sections)
+    # so the engine receives the complete effective configuration.
+    from config.loader import load_strategy as load_strategy_yaml
+    cfg = load_strategy_yaml()
 
     try:
-        result = run_backtest(symbols, start, end, cfg.model_dump(), loader=load_ohlcv)
+        result = run_backtest(symbols, start, end, cfg, loader=load_ohlcv)
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: backtest failed: {exc}", file=sys.stderr)
         return 1
 
     if args.format == "json":
+        # Convert BacktestResult to a structured dict for JSON output
+        if hasattr(result, "to_dict"):
+            result = result.to_dict()
         _print_json(result)
     else:
         from backtest.reports import print_summary
@@ -402,13 +412,19 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 
 def cmd_config_show(args: argparse.Namespace) -> int:
     from config.loader import load_strategy_config
+    from config.loader import load_strategy as load_strategy_yaml
+
     cfg = load_strategy_config()
+    # Merge the full YAML strategy config (includes gates, risk, patterns)
+    full_cfg = load_strategy_yaml()
+    merged = full_cfg.copy()
+    merged["version"] = cfg.version
 
     if args.format == "json":
-        _print_json(cfg.model_dump())
+        _print_json(merged)
     else:
         print(f"Strategy config (version: {cfg.version})")
-        for k, v in cfg.model_dump().items():
+        for k, v in merged.items():
             print(f"  {k}: {v}")
     return 0
 
