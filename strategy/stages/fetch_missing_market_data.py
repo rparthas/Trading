@@ -8,6 +8,8 @@ files.
 """
 
 from datetime import date
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from time import monotonic
 from typing import Any
 
 import pandas as pd
@@ -68,23 +70,52 @@ def fetch_missing_market_data(
 
     loader = loader or get_loader(use_cache=use_cache)
 
+    data_cfg = cfg.get("data", {})
+    request_timeout = max(0.001, float(data_cfg.get("request_timeout_seconds", 30)))
+    stage_timeout = max(0.001, float(data_cfg.get("stage_timeout_seconds", 300)))
+    retries = max(0, int(data_cfg.get("retries", 1)))
+    deadline = monotonic() + stage_timeout
+
     fetched: list[str] = []
     errors: list[tuple[str, str]] = []
     data: dict[str, pd.DataFrame] = {}
 
     for sym in symbols:
-        try:
-            df = loader.load_ohlcv(sym, start, session_date)
-            if df is not None and not df.empty:
-                fetched.append(sym)
-            data[sym] = df if df is not None else pd.DataFrame()
-        except Exception as exc:  # noqa: BLE001
-            errors.append((sym, str(exc)))
-            data[sym] = pd.DataFrame()
+        data[sym] = pd.DataFrame()
+        for attempt in range(retries + 1):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                errors.append((sym, "stage deadline exceeded"))
+                break
+            executor = ThreadPoolExecutor(max_workers=1)
+            future = executor.submit(loader.load_ohlcv, sym, start, session_date)
+            try:
+                df = future.result(timeout=min(request_timeout, remaining))
+            except FutureTimeout:
+                future.cancel()
+                executor.shutdown(wait=False, cancel_futures=True)
+                if attempt == retries or monotonic() >= deadline:
+                    errors.append((sym, "request deadline exceeded"))
+                    break
+                continue
+            except Exception as exc:  # noqa: BLE001
+                executor.shutdown(wait=False, cancel_futures=True)
+                if attempt == retries:
+                    errors.append((sym, str(exc)))
+                continue
+            else:
+                executor.shutdown(wait=False, cancel_futures=True)
+                if df is not None and not df.empty:
+                    fetched.append(sym)
+                    data[sym] = df
+                else:
+                    errors.append((sym, "provider returned no data"))
+                break
 
     return {
         "session_date": session_date,
         "data": data,
         "fetched": fetched,
         "errors": errors,
+        "failed": bool(errors) and not fetched,
     }

@@ -192,6 +192,11 @@ class DailyTradingOrchestrator:
             self._set_stage_status(state_name, "failed", str(exc))
             return False
         self._stage_results[f"stage{STAGE_KEYS.index(key) + 1}_{key}"] = output
+        if isinstance(output, dict) and output.get("failed"):
+            errors = output.get("errors") or []
+            self.error_message = f"Stage {display} failed: {errors}"
+            self._set_stage_status(state_name, "failed", self.error_message)
+            return False
         self._set_stage_status(state_name, "completed")
         print(f"Stage {display} OK")
         return True

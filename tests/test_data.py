@@ -6,6 +6,7 @@ import pandas as pd
 
 from data.cache import OHLCVCache
 from data.normalizer import normalize_ohlcv, slice_date_range
+from strategy.stages.fetch_missing_market_data import fetch_missing_market_data
 
 
 def _sample_df() -> pd.DataFrame:
@@ -50,3 +51,25 @@ def test_cache_covers_range(tmp_path):
     cache.write("TCS", normalize_ohlcv(_sample_df()))
     assert cache.covers_range("TCS", pd.Timestamp("2026-01-01"), pd.Timestamp("2026-01-03"))
     assert not cache.covers_range("TCS", pd.Timestamp("2025-01-01"), pd.Timestamp("2026-01-03"))
+
+
+def test_fetch_missing_data_bounds_unavailable_provider():
+    from time import monotonic
+
+    class HangingLoader:
+        def load_ohlcv(self, symbol, start, end):
+            import time
+            time.sleep(0.3)
+            return pd.DataFrame()
+
+    started = monotonic()
+    result = fetch_missing_market_data(
+        date(2026, 1, 3), symbols=["TEST"], loader=HangingLoader(),
+        cfg={"timeframe": {"lookback_months": 1}, "data": {
+            "request_timeout_seconds": 0.02, "stage_timeout_seconds": 0.04,
+            "retries": 0,
+        }},
+    )
+    assert monotonic() - started < 0.2
+    assert result["failed"] is True
+    assert "deadline" in result["errors"][0][1]
