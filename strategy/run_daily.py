@@ -212,10 +212,18 @@ class DailyTradingOrchestrator:
     # Backward-compatible stage method: the existing failure-injection test
     # patches ``_run_scan_stage``.
     def _run_scan_stage(self) -> bool:
+        validation = self._stage_results.get("stage3_validate_universe", {})
+        scan_symbols = validation.get("valid_symbols")
+        symbols_to_scan = scan_symbols if self.symbols is None else [s for s in self.symbols if s in scan_symbols]
+        if not symbols_to_scan:
+            return self._execute("scan", "run_nifty100_scan", lambda: {
+                "scan_result": None, "candidates_count": 0, "qualified_count": 0,
+                "rejected_count": 0, "no_pattern_count": 0,
+            })
         return self._execute("scan", "run_nifty100_scan", lambda: run_nifty100_scan(
             self.session_date,
             cfg=self._cfg,
-            symbols=self.symbols,
+            symbols=symbols_to_scan,
             loader=self._loader_instance,
         ))
 

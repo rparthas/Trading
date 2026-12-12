@@ -58,6 +58,7 @@ def validate_universe(
     valid_symbols: list[str] = []
     missing_symbols: list[str] = []
     data_quality_issues: list[tuple[str, str]] = []
+    loaded_frames: dict[str, pd.DataFrame] = {}
 
     for sym in symbols:
         try:
@@ -66,6 +67,7 @@ def validate_universe(
                 missing_symbols.append(sym)
                 data_quality_issues.append((sym, "no data available"))
                 continue
+            loaded_frames[sym] = df
             # Basic quality: non‑empty, required OHLCV columns, no all‑NaN closes
             required = {"open", "high", "low", "close", "volume"}
             if not required.issubset(set(df.columns)):
@@ -79,6 +81,26 @@ def validate_universe(
                 missing_symbols.append(sym)
                 data_quality_issues.append((sym, "all‑NaN close series"))
                 continue
+            if not df.index.is_monotonic_increasing or df.index.has_duplicates:
+                missing_symbols.append(sym)
+                data_quality_issues.append((sym, "malformed bars: unsorted or duplicate dates"))
+                continue
+            if any(df[col].isna().any() for col in required):
+                missing_symbols.append(sym)
+                data_quality_issues.append((sym, "malformed bars: missing OHLCV values"))
+                continue
+            if ((df["high"] < df["low"]).any() or (df["close"] <= 0).any()
+                    or (df["open"] <= 0).any() or (df["high"] <= 0).any()
+                    or (df["low"] <= 0).any() or (df["volume"] < 0).any()
+                    or (df["close"] > df["high"]).any() or (df["close"] < df["low"]).any()):
+                missing_symbols.append(sym)
+                data_quality_issues.append((sym, "malformed bars: invalid OHLCV values"))
+                continue
+            last_bar = pd.Timestamp(df.index[-1]).date()
+            if (session_date - last_bar).days > int(cfg.get("data", {}).get("max_stale_days", 5)):
+                missing_symbols.append(sym)
+                data_quality_issues.append((sym, f"stale data: last bar {last_bar}"))
+                continue
             # Check for extreme volume zeros that may indicate bad data
             if (df["volume"] == 0).all():
                 missing_symbols.append(sym)
@@ -88,6 +110,26 @@ def validate_universe(
         except Exception as exc:  # noqa: BLE001
             missing_symbols.append(sym)
             data_quality_issues.append((sym, f"load error: {exc}"))
+
+    # Use sessions observed elsewhere in the same exchange universe as the
+    # calendar, avoiding false holiday gaps from a hard-coded weekday calendar.
+    session_dates = set()
+    for sym in valid_symbols:
+        session_dates.update(pd.DatetimeIndex(loaded_frames[sym].index).date)
+    for sym in list(valid_symbols):
+        observed = set(pd.DatetimeIndex(loaded_frames[sym].index).date)
+        missing_sessions = sorted(d for d in session_dates if d <= session_date and d not in observed)
+        if missing_sessions:
+            valid_symbols.remove(sym)
+            missing_symbols.append(sym)
+            data_quality_issues.append((sym, f"missing session bars: {', '.join(d.isoformat() for d in missing_sessions[:5])}"))
+
+    if data_quality_issues:
+        from data.db import AuditEventRepository, get_db
+        audit = AuditEventRepository(get_db())
+        for symbol, reason in data_quality_issues:
+            audit.record(event_type="market_data_quality", entity_type="symbol",
+                         entity_id=symbol, details=f"{session_date.isoformat()}: {reason}")
 
     return {
         "session_date": session_date,

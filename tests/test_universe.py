@@ -20,6 +20,20 @@ from data.universe import (
 from data.models import SymbolMetadata, UniverseType, DataProvider
 
 
+def test_nse_universe_provider_has_bounded_retry_deadline(monkeypatch):
+    from strategy.stages.sync_nifty100_universe import _fetch_nse_nifty100
+    import requests
+    calls = []
+    def unavailable(url, timeout):
+        calls.append(timeout)
+        raise requests.Timeout("offline")
+    monkeypatch.setattr("strategy.stages.sync_nifty100_universe.requests.get", unavailable)
+    result = _fetch_nse_nifty100(request_timeout=.01, stage_timeout=.05, retries=1)
+    assert result is None
+    assert len(calls) == 2
+    assert all(timeout <= .01 for timeout in calls)
+
+
 class TestSymbolMetadata:
     """Tests for SymbolMetadata model."""
 

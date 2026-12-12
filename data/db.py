@@ -593,6 +593,13 @@ class OrderRepository:
         with self.db.transaction() as conn:
             return conn.execute("SELECT * FROM order_rejections WHERE order_id = ?", (order_id,)).fetchone()
 
+    def list_rejections(self, portfolio_id: str | None = None) -> list[Any]:
+        with self.db.transaction() as conn:
+            if portfolio_id:
+                return conn.execute("SELECT * FROM order_rejections WHERE portfolio_id = ? ORDER BY rejected_at, order_id",
+                                    (portfolio_id,)).fetchall()
+            return conn.execute("SELECT * FROM order_rejections ORDER BY rejected_at, order_id").fetchall()
+
     def get(self, order_id: str) -> Any:
         with self.db.transaction() as conn:
             return conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()

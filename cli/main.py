@@ -971,17 +971,22 @@ def cmd_diagnostics_rejections(args: argparse.Namespace) -> int:
 
     order_repo = OrderRepository()
     orders = order_repo.list(status="rejected")
+    rejected = [dict(order) for order in orders]
+    rejected.extend({"id": row["order_id"], "symbol": row["symbol"],
+                     "direction": row["direction"], "status": "rejected",
+                     "reason": row["reason"]}
+                    for row in order_repo.list_rejections())
 
     if args.format == "json":
-        _print_json([dict(o) for o in orders])
+        _print_json(rejected)
         return 0
 
-    if not orders:
+    if not rejected:
         print("No rejected orders found.")
         return 0
 
-    for o in orders:
-        print(f"Order: {o['id']} | Symbol: {o.get('symbol', '')} | Direction: {o.get('direction', '')} | Status: {o.get('status', '')}")
+    for o in rejected:
+        print(f"Order: {o['id']} | Symbol: {o.get('symbol', '')} | Direction: {o.get('direction', '')} | Status: {o.get('status', '')} | Reason: {o.get('reason', '')}")
     return 0
 
 

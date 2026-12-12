@@ -112,6 +112,13 @@ def fetch_missing_market_data(
                     errors.append((sym, "provider returned no data"))
                 break
 
+    if errors:
+        from data.db import AuditEventRepository, get_db
+        audit = AuditEventRepository(get_db())
+        for symbol, reason in errors:
+            audit.record(event_type="market_data_fetch_failure", entity_type="symbol",
+                         entity_id=symbol, details=f"{session_date.isoformat()}: {reason}")
+
     return {
         "session_date": session_date,
         "data": data,
