@@ -369,10 +369,50 @@ class TradingDatabase:
     ) -> Optional[int]:
         """Create a new order. Returns the database rowid."""
         try:
+            from config import load_strategy
+            risk = load_strategy().get("risk", {})
+            entry = float(price or 0)
+            stop = float(stop_price or 0)
+            quantity = int(quantity)
+            self.conn.execute("BEGIN IMMEDIATE")
+            portfolio = self._execute("SELECT initial_capital FROM portfolios WHERE id = ?", (portfolio_id,)).fetchone()
+            capital = float(portfolio["initial_capital"]) if portfolio else 0.0
+            reasons = []
+            if capital <= 0:
+                reasons.append("portfolio has no positive initial capital")
+            existing_positions = self._execute(
+                "SELECT symbol, direction, entry_price, stop_price, quantity FROM positions WHERE portfolio_id = ?",
+                (portfolio_id,),
+            ).fetchall()
+            pending_orders = self._execute(
+                "SELECT symbol, direction, price AS entry, stop_price AS stop_price, quantity FROM orders WHERE portfolio_id = ? AND status = 'PENDING'",
+                (portfolio_id,),
+            ).fetchall()
+            current = [{"symbol": r["symbol"], "direction": r["direction"],
+                        "entry": float(r["entry_price"] if "entry_price" in r.keys() else r["entry"] or 0),
+                        "stop": float(r["stop_price"] or 0), "quantity": int(r["quantity"])}
+                       for r in [*existing_positions, *pending_orders]]
+            if any(r["symbol"] == symbol for r in current):
+                reasons.append("symbol already has an open position or pending order")
+            if capital > 0 and abs(entry - stop) * quantity > capital * float(risk.get("max_risk_per_trade_pct", .5)) / 100:
+                reasons.append(f"risk per trade exceeds {float(risk.get('max_risk_per_trade_pct', .5)):.2f}%")
+            notional = abs(entry) * quantity
+            if capital > 0 and notional > capital * float(risk.get("max_position_pct", 10)) / 100:
+                reasons.append(f"position size exceeds {float(risk.get('max_position_pct', 10)):.2f}%")
+            if len(current) + 1 > int(risk.get("max_open_positions", 5)):
+                reasons.append(f"open positions exceed limit {int(risk.get('max_open_positions', 5))}")
+            gross = sum(abs(r["entry"] * r["quantity"]) for r in current) + notional
+            if capital > 0 and gross > capital * float(risk.get("max_gross_exposure_pct", 100)) / 100:
+                reasons.append(f"gross exposure exceeds {float(risk.get('max_gross_exposure_pct', 100)):.2f}%")
+            short_exposure = sum(abs(r["entry"] * r["quantity"]) for r in current if r["direction"] == "SHORT")
+            if direction == "SHORT":
+                short_exposure += notional
+            if capital > 0 and short_exposure > capital * float(risk.get("max_short_exposure_pct", 50)) / 100:
+                reasons.append(f"short exposure exceeds {float(risk.get('max_short_exposure_pct', 50)):.2f}%")
             cursor = self._execute(
                 """INSERT INTO orders 
-                   (portfolio_id, order_id, symbol, direction, order_type, quantity, price, stop_price, target_price) 
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (portfolio_id, order_id, symbol, direction, order_type, quantity, price, stop_price, target_price, status, reason)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     portfolio_id,
                     order_id,
@@ -383,12 +423,14 @@ class TradingDatabase:
                     str(price) if price else None,
                     str(stop_price) if stop_price else None,
                     str(target_price) if target_price else None,
+                    "REJECTED" if reasons else "PENDING",
+                    "; ".join(reasons) if reasons else None,
                 ),
             )
             order_rowid = cursor.lastrowid
             self.conn.commit()
             logger.info(
-                "Order created",
+                "Order rejected" if reasons else "Order created",
                 order_rowid=order_rowid,
                 order_id=order_id,
                 symbol=symbol,
@@ -396,6 +438,7 @@ class TradingDatabase:
             )
             return order_rowid
         except sqlite3.IntegrityError as e:
+            self.conn.rollback()
             logger.warning("Order creation failed - duplicate order_id", order_id=order_id, error=str(e))
             return None
 

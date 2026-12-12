@@ -47,7 +47,7 @@ def _outcome_from_pnl(pnl: float) -> str:
     return "Breakeven"
 
 
-def open_paper_from_plan(
+def _open_paper_from_plan_unlocked(
     entries: list[dict[str, Any]],
     plan: TradePlan,
     *,
@@ -56,12 +56,33 @@ def open_paper_from_plan(
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Append an open paper position. Returns updated entries and an error message if blocked."""
     cfg = cfg or load_strategy()
-    max_positions = int(cfg.get("risk", {}).get("max_open_positions", 5))
+    risk = cfg.get("risk", {})
+    max_positions = int(risk.get("max_open_positions", 5))
     open_now = paper_open_entries(entries)
+    capital = float(risk.get("account_size", 1_000_000))
+    notional = abs(float(plan.entry)) * int(plan.shares)
+    reasons = []
     if len(open_now) >= max_positions:
-        return entries, f"Already at max open paper positions ({max_positions})."
+        reasons.append(f"open positions exceed limit {max_positions}")
     if any(e["symbol"] == plan.symbol and e.get("status") == "open" for e in entries if e.get("type") == PAPER_TYPE):
-        return entries, f"{plan.symbol} already has an open paper position."
+        reasons.append("symbol already has an open paper position")
+    if capital > 0 and abs(float(plan.entry) - float(plan.stop)) * int(plan.shares) > capital * float(risk.get("max_risk_per_trade_pct", .5)) / 100:
+        reasons.append(f"risk per trade exceeds {float(risk.get('max_risk_per_trade_pct', .5)):.2f}%")
+    if capital > 0 and notional > capital * float(risk.get("max_position_pct", 10)) / 100:
+        reasons.append(f"position size exceeds {float(risk.get('max_position_pct', 10)):.2f}%")
+    gross = sum(abs(float(e.get("entry", 0)) * int(e.get("shares", 0))) for e in open_now) + notional
+    if capital > 0 and gross > capital * float(risk.get("max_gross_exposure_pct", 100)) / 100:
+        reasons.append(f"gross exposure exceeds {float(risk.get('max_gross_exposure_pct', 100)):.2f}%")
+    shorts = sum(abs(float(e.get("entry", 0)) * int(e.get("shares", 0))) for e in open_now if e.get("direction") == "SHORT")
+    if plan.direction.value == "SHORT":
+        shorts += notional
+    if capital > 0 and shorts > capital * float(risk.get("max_short_exposure_pct", 50)) / 100:
+        reasons.append(f"short exposure exceeds {float(risk.get('max_short_exposure_pct', 50)):.2f}%")
+    if reasons:
+        from paper.journal import record_paper_rejection
+        reason = "; ".join(reasons)
+        record_paper_rejection(plan.symbol, plan.direction.value, reason)
+        return entries, reason
 
     entry_date = plan.scan_date or date.today()
     holding_days = _max_holding_days(plan, cfg)
@@ -87,6 +108,20 @@ def open_paper_from_plan(
     updated = [payload, *entries]
     save_journal(updated)
     return updated, None
+
+
+def open_paper_from_plan(
+    entries: list[dict[str, Any]],
+    plan: TradePlan,
+    *,
+    cfg: dict | None = None,
+    notes: str = "",
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Atomically check configured risk limits and persist an accepted entry."""
+    from paper.journal import JOURNAL_PATH, _JOURNAL_LOCK, load_journal
+    with _JOURNAL_LOCK:
+        current = load_journal() if JOURNAL_PATH.exists() else entries
+        return _open_paper_from_plan_unlocked(current, plan, cfg=cfg, notes=notes)
 
 
 def _max_exit_ts(entry: dict[str, Any]) -> pd.Timestamp:

@@ -55,6 +55,14 @@ def generate_paper_orders(
     """
     cfg = cfg or load_strategy()
     strategy_version = str(cfg.get("version", "1.0.0"))
+    risk = cfg.get("risk", {})
+    risk_limits = {
+        "max_risk_per_trade_pct": float(risk.get("max_risk_per_trade_pct", 0.5)),
+        "max_position_pct": float(risk.get("max_position_pct", 10.0)),
+        "max_open_positions": float(risk.get("max_open_positions", 5)),
+        "max_gross_exposure_pct": float(risk.get("max_gross_exposure_pct", 100.0)),
+        "max_short_exposure_pct": float(risk.get("max_short_exposure_pct", 50.0)),
+    }
 
     next_open = _next_session_open(session_date)
     order_repo = OrderRepository(get_db())
@@ -93,7 +101,13 @@ def generate_paper_orders(
             pattern=pattern,
             scan_date=next_open,
             strategy_version=strategy_version,
+            risk_limits=risk_limits,
         )
+        rejection = order_repo.rejection(order_id)
+        if rejection:
+            orders.append({"order_id": order_id, "symbol": symbol, "direction": direction,
+                           "status": "rejected", "reason": rejection["reason"]})
+            continue
         orders.append(
             {
                 "order_id": order_id,

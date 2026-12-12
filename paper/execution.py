@@ -195,6 +195,16 @@ class ExecutionEngine:
             scan_date=execution_date,
             strategy_version=strategy_version,
         )
+        rejection = self.order_repo.rejection(order_id)
+        if rejection:
+            return {
+                "order_id": order_id,
+                "symbol": symbol,
+                "direction": direction,
+                "quantity": quantity,
+                "status": OrderStatus.REJECTED.value,
+                "reason": rejection["reason"],
+            }
 
         # Create execution record
         execution = self.execution_repo.record(

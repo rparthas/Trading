@@ -31,6 +31,7 @@ def _sample_plan() -> TradePlan:
 def isolated_journal(tmp_path, monkeypatch):
     path = tmp_path / "trades.json"
     monkeypatch.setattr("paper.journal.JOURNAL_PATH", path)
+    monkeypatch.setattr("paper.journal.REJECTION_PATH", tmp_path / "rejections.json")
 
 
 def test_open_paper_blocks_duplicate_symbol():
@@ -76,3 +77,18 @@ def test_refresh_closes_on_stop_hit():
     assert closed["exit_reason"] == "stop"
     assert closed["exit_price"] == 95.0
     assert closed["pnl"] == calc_pnl("LONG", 100.0, 95.0, 10)
+
+
+def test_legacy_paper_entry_persists_risk_rejection_without_position():
+    from paper.journal import REJECTION_PATH, load_journal
+    plan = _sample_plan()
+    oversized = plan.model_copy(update={"shares": 10000})
+    entries, reason = open_paper_from_plan([], oversized, cfg={"risk": {
+        "account_size": 100000, "max_risk_per_trade_pct": .5,
+        "max_position_pct": 10, "max_open_positions": 5,
+        "max_gross_exposure_pct": 100, "max_short_exposure_pct": 50,
+    }})
+    assert entries == []
+    assert reason and "risk per trade" in reason and "position size" in reason
+    assert load_journal() == []
+    assert "risk per trade" in REJECTION_PATH.read_text()

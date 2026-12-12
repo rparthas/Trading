@@ -229,6 +229,16 @@ CREATE TABLE IF NOT EXISTS audit_events (
     details TEXT
 );
 
+CREATE TABLE IF NOT EXISTS order_rejections (
+    order_id TEXT PRIMARY KEY,
+    portfolio_id TEXT NOT NULL REFERENCES portfolios(id),
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    candidate_json TEXT NOT NULL,
+    rejected_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_positions_portfolio_id ON positions(portfolio_id);
 CREATE INDEX IF NOT EXISTS idx_positions_symbol ON positions(symbol);
 CREATE INDEX IF NOT EXISTS idx_transactions_portfolio_id ON transactions(portfolio_id);
@@ -317,10 +327,10 @@ class Database:
         conn.commit()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         """Context manager providing a transactional write boundary."""
         conn = self._get_connection()
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         try:
             yield conn
             conn.commit()
@@ -495,8 +505,20 @@ class OrderRepository:
         pattern: str,
         scan_date: date,
         strategy_version: str,
+        risk_limits: dict[str, float] | None = None,
     ) -> str:
-        with self.db.transaction() as conn:
+        with self.db.transaction(immediate=True) as conn:
+            limits = risk_limits or self._load_risk_limits()
+            reasons = self._acceptance_reasons(
+                conn, portfolio_id, symbol, direction, float(entry), float(stop), int(shares), limits
+            )
+            if reasons:
+                conn.execute(
+                    "INSERT INTO order_rejections (order_id, portfolio_id, symbol, direction, reason, candidate_json) VALUES (?, ?, ?, ?, ?, ?)",
+                    (order_id, portfolio_id, symbol, direction, "; ".join(reasons),
+                     __import__("json").dumps({"entry": float(entry), "stop": float(stop), "shares": int(shares)})),
+                )
+                return order_id
             conn.execute(
                 """
                 INSERT INTO orders (
@@ -520,6 +542,56 @@ class OrderRepository:
                 ),
             )
         return order_id
+
+    @staticmethod
+    def _load_risk_limits() -> dict[str, float]:
+        from config import load_strategy
+        risk = load_strategy().get("risk", {})
+        return {
+            "max_risk_per_trade_pct": float(risk.get("max_risk_per_trade_pct", 0.5)),
+            "max_position_pct": float(risk.get("max_position_pct", 10.0)),
+            "max_open_positions": float(risk.get("max_open_positions", 5)),
+            "max_gross_exposure_pct": float(risk.get("max_gross_exposure_pct", 100.0)),
+            "max_short_exposure_pct": float(risk.get("max_short_exposure_pct", 50.0)),
+        }
+
+    @staticmethod
+    def _acceptance_reasons(conn, portfolio_id, symbol, direction, entry, stop, shares, limits):
+        portfolio = conn.execute("SELECT initial_capital FROM portfolios WHERE id = ?", (portfolio_id,)).fetchone()
+        capital = float(portfolio["initial_capital"]) if portfolio else 0.0
+        if capital <= 0:
+            return ["portfolio has no positive initial capital"]
+        rows = conn.execute(
+            "SELECT symbol, direction, entry_price AS entry, stop, shares FROM positions WHERE portfolio_id = ? AND exit_date IS NULL "
+            "UNION ALL SELECT symbol, direction, entry, stop, shares FROM orders WHERE portfolio_id = ? AND status = 'pending'",
+            (portfolio_id, portfolio_id),
+        ).fetchall()
+        reasons = []
+        if shares <= 0 or entry <= 0 or stop <= 0:
+            reasons.append("order quantity and prices must be positive")
+        if any(r["symbol"] == symbol for r in rows):
+            reasons.append("symbol already has an open position or pending order")
+        risk_amount = abs(entry - stop) * shares
+        if risk_amount > capital * limits["max_risk_per_trade_pct"] / 100:
+            reasons.append(f"risk per trade exceeds {limits['max_risk_per_trade_pct']:.2f}%")
+        notional = abs(entry) * shares
+        if notional > capital * limits["max_position_pct"] / 100:
+            reasons.append(f"position size exceeds {limits['max_position_pct']:.2f}%")
+        if len(rows) + 1 > limits["max_open_positions"]:
+            reasons.append(f"open positions exceed limit {int(limits['max_open_positions'])}")
+        gross = sum(abs(float(r["entry"]) * int(r["shares"])) for r in rows) + notional
+        if gross > capital * limits["max_gross_exposure_pct"] / 100:
+            reasons.append(f"gross exposure exceeds {limits['max_gross_exposure_pct']:.2f}%")
+        shorts = sum(abs(float(r["entry"]) * int(r["shares"])) for r in rows if r["direction"] == "SHORT")
+        if direction == "SHORT":
+            shorts += notional
+        if shorts > capital * limits["max_short_exposure_pct"] / 100:
+            reasons.append(f"short exposure exceeds {limits['max_short_exposure_pct']:.2f}%")
+        return reasons
+
+    def rejection(self, order_id: str):
+        with self.db.transaction() as conn:
+            return conn.execute("SELECT * FROM order_rejections WHERE order_id = ?", (order_id,)).fetchone()
 
     def get(self, order_id: str) -> Any:
         with self.db.transaction() as conn:
