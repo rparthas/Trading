@@ -8,6 +8,13 @@ data:
   provider: yfinance
   symbol_suffix: .NS
   cache_dir: data/cache
+  request_timeout_seconds: 30
+  stage_timeout_seconds: 300
+  retries: 1
+  universe_request_timeout_seconds: 30
+  universe_stage_timeout_seconds: 60
+  universe_retries: 1
+  max_stale_days: 5
 
 universe:
   type: nifty100
