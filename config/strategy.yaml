@@ -87,6 +87,8 @@ risk:
   max_risk_per_trade_pct: 0.5
   max_position_pct: 10.0
   max_open_positions: 5
+  max_gross_exposure_pct: 100.0
+  max_short_exposure_pct: 50.0
   indicator_confirmation_size_multiplier: 1.25  # Ch. 19: increase size if MACD/RSI confirm
 
 indicators:

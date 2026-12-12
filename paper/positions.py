@@ -60,13 +60,14 @@ def _open_paper_from_plan_unlocked(
     max_positions = int(risk.get("max_open_positions", 5))
     open_now = paper_open_entries(entries)
     capital = float(risk.get("account_size", 1_000_000))
-    notional = abs(float(plan.entry)) * int(plan.shares)
+    shares = int(plan.shares) if int(plan.shares) > 0 else 1
+    notional = abs(float(plan.entry)) * shares
     reasons = []
     if len(open_now) >= max_positions:
         reasons.append(f"open positions exceed limit {max_positions}")
     if any(e["symbol"] == plan.symbol and e.get("status") == "open" for e in entries if e.get("type") == PAPER_TYPE):
         reasons.append("symbol already has an open paper position")
-    if capital > 0 and abs(float(plan.entry) - float(plan.stop)) * int(plan.shares) > capital * float(risk.get("max_risk_per_trade_pct", .5)) / 100:
+    if capital > 0 and abs(float(plan.entry) - float(plan.stop)) * shares > capital * float(risk.get("max_risk_per_trade_pct", .5)) / 100:
         reasons.append(f"risk per trade exceeds {float(risk.get('max_risk_per_trade_pct', .5)):.2f}%")
     if capital > 0 and notional > capital * float(risk.get("max_position_pct", 10)) / 100:
         reasons.append(f"position size exceeds {float(risk.get('max_position_pct', 10)):.2f}%")
@@ -96,7 +97,7 @@ def _open_paper_from_plan_unlocked(
         "entry": float(plan.entry),
         "stop": float(plan.stop),
         "target": float(plan.target),
-        "shares": int(plan.shares) if plan.shares > 0 else 1,
+        "shares": shares,
         "pattern": plan.pattern,
         "prior_trend": plan.prior_trend,
         "rr": float(plan.rr),
