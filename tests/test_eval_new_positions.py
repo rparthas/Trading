@@ -75,3 +75,5 @@ def test_multiple_same_session_exits_all_persisted():
     assert len(closed) == 2, f"Expected 2 closed entries, got {len(closed)}"
     for e in closed:
         assert e["exit_reason"] == "stop"
+    assert sum(e["pnl"] for e in closed) == -20.0
+    assert 500000 + sum(e["pnl"] for e in closed) == 499980
