@@ -67,6 +67,35 @@ def test_cross_symbol_calendar_detects_missing_session():
     assert "missing session bars" in reasons["GAPPED"]
 
 
+def test_cross_symbol_calendar_ignores_dates_seen_only_in_one_symbol():
+    session = date(2026, 1, 8)
+    frames = {
+        "A": _bars(["2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]),
+        "B": _bars(["2026-01-06", "2026-01-07", "2026-01-08"]),
+        "C": _bars(["2026-01-06", "2026-01-07", "2026-01-08"]),
+    }
+    result = validate_universe(session, symbols=list(frames), loader=Loader(frames),
+                               cfg={"timeframe": {"lookback_months": 1}})
+    assert result["valid"] is True
+    assert result["valid_symbols"] == list(frames)
+
+
+def test_cross_symbol_calendar_uses_majority_sessions_not_symbol_union():
+    session = date(2026, 1, 8)
+    frames = {
+        "GAPPED": _bars(["2026-01-06", "2026-01-08"]),
+        "REFERENCE1": _bars(["2026-01-06", "2026-01-07", "2026-01-08"]),
+        "REFERENCE2": _bars(["2026-01-06", "2026-01-07", "2026-01-08"]),
+    }
+    result = validate_universe(session, symbols=list(frames), loader=Loader(frames),
+                               cfg={"timeframe": {"lookback_months": 1}})
+    reasons = dict(result["data_quality_issues"])
+    assert "GAPPED" in result["missing_symbols"]
+    assert "missing session bars: 2026-01-07" in reasons["GAPPED"]
+    assert "REFERENCE1" in result["valid_symbols"]
+    assert "REFERENCE2" in result["valid_symbols"]
+
+
 def test_partial_universe_scan_uses_only_quality_approved_symbols_and_keeps_position(tmp_path, monkeypatch):
     from strategy.run_daily import DailyTradingOrchestrator
     import strategy.run_daily as daily

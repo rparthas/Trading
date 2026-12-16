@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,7 +32,20 @@ class OHLCVCache:
         path = self._parquet_path(symbol)
         if not path.exists():
             return None
-        df = pd.read_parquet(path)
+        try:
+            df = pd.read_parquet(path)
+        except Exception:
+            # Preserve the damaged artifact for inspection, then let the
+            # cached loader fetch a clean copy from its configured provider.
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            quarantine = path.with_name(f"{path.name}.corrupt-{stamp}")
+            try:
+                path.replace(quarantine)
+            except OSError:
+                # Another process may already have replaced/quarantined it.
+                if path.exists():
+                    raise
+            return None
         if not isinstance(df.index, pd.DatetimeIndex):
             df.index = pd.to_datetime(df.index)
         return normalize_ohlcv(df, symbol=symbol)
@@ -43,7 +58,15 @@ class OHLCVCache:
 
     def write(self, symbol: str, df: pd.DataFrame, source: str = "unknown") -> None:
         normalized = normalize_ohlcv(df, symbol=symbol)
-        normalized.to_parquet(self._parquet_path(symbol))
+        path = self._parquet_path(symbol)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        os.close(fd)
+        temp_path = Path(temp_name)
+        try:
+            normalized.to_parquet(temp_path)
+            temp_path.replace(path)
+        finally:
+            temp_path.unlink(missing_ok=True)
         meta = {
             "symbol": symbol,
             "source": source,

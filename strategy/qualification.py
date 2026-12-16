@@ -134,18 +134,34 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
     vol_min = vol_cfg.get("minimum_ratio", 1.0)
     vol_ratio = volume_ratio(df, vol_period)
     vol_ok = volume_confirmed(df, vol_period, vol_min)
+    previous_pattern_ratio = None
     if vol_cfg.get("confirm_both_pattern_days") and len(df) >= 2:
         prev_avg = df["volume"].iloc[-(vol_period + 1) : -1].mean()
-        prev_ratio = float(df["volume"].iloc[-2]) / prev_avg if prev_avg > 0 else 0.0
-        vol_ok = vol_ok and prev_ratio >= vol_min
+        previous_pattern_ratio = float(df["volume"].iloc[-2]) / prev_avg if prev_avg > 0 else 0.0
+        vol_ok = vol_ok and previous_pattern_ratio >= vol_min
+    volume_value = {
+        "latest_ratio": round(vol_ratio, 3),
+        "previous_pattern_day_ratio": (
+            round(previous_pattern_ratio, 3) if previous_pattern_ratio is not None else None
+        ),
+    }
+    failed_volume_days = []
+    if vol_ratio < vol_min:
+        failed_volume_days.append(f"latest day {vol_ratio:.2f}x")
+    if previous_pattern_ratio is not None and previous_pattern_ratio < vol_min:
+        failed_volume_days.append(f"previous pattern day {previous_pattern_ratio:.2f}x")
+    volume_message = (
+        "volume confirmed" if vol_ok else
+        f"volume insufficient ({', '.join(failed_volume_days)}; minimum {vol_min:.2f}x)"
+    )
     gate_results.append(
         GateResult(
             gate="volume_confirmed",
             gate_type=_gate_type(cfg, "volume_confirmed"),
             passed=vol_ok,
-            value=round(vol_ratio, 3),
+            value=volume_value,
             threshold=vol_min,
-            message="volume confirmed" if vol_ok else f"volume insufficient ({vol_ratio:.2f}x)",
+            message=volume_message,
         )
     )
 

@@ -72,6 +72,19 @@ def test_qualify_and_build_plan_with_synthetic_data():
         assert plan.rr >= cfg["risk_reward"]["minimum"]
 
 
+def test_volume_rejection_reports_both_pattern_day_ratios():
+    cfg = load_strategy()
+    df = _make_downtrend_df()
+    # Keep the latest volume above average while making the prior pattern
+    # candle fail the configured both-days requirement.
+    df.iloc[-2, df.columns.get_loc("volume")] = 100_000
+    analysis = qualify_trade("TEST", df, cfg, date(2026, 9, 19))
+    gate = next(g for g in analysis.gate_results if g.gate == "volume_confirmed")
+    assert gate.value["latest_ratio"] >= cfg["volume"]["minimum_ratio"]
+    assert gate.value["previous_pattern_day_ratio"] < cfg["volume"]["minimum_ratio"]
+    assert "previous pattern day" in gate.message
+
+
 def test_scan_universe_mock_loader(tmp_path):
     cfg = load_strategy()
     df = _make_downtrend_df()

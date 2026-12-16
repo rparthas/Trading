@@ -39,7 +39,11 @@ def build_trade_plan(analysis: TradeAnalysis, cfg: dict) -> TradePlan | None:
 
     rr = calc_rr(entry, stop, target, pattern.direction)
     vol_gate = _gate_value(analysis, "volume_confirmed")
-    volume_ratio = float(vol_gate.value) if vol_gate and vol_gate.value is not None else 0.0
+    raw_volume = vol_gate.value if vol_gate else None
+    if isinstance(raw_volume, dict):
+        volume_ratio = float(raw_volume.get("latest_ratio") or 0.0)
+    else:  # Backward compatibility with older serialized gate results.
+        volume_ratio = float(raw_volume) if raw_volume is not None else 0.0
 
     trend_gate = _gate_value(analysis, "prior_trend")
     prior_trend = str(trend_gate.value) if trend_gate and trend_gate.value else "unknown"

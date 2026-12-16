@@ -111,14 +111,21 @@ def validate_universe(
             missing_symbols.append(sym)
             data_quality_issues.append((sym, f"load error: {exc}"))
 
-    # Use sessions observed elsewhere in the same exchange universe as the
-    # calendar, avoiding false holiday gaps from a hard-coded weekday calendar.
-    session_dates = set()
+    # Infer exchange sessions from dates observed for most symbols. A union
+    # makes a single stray bar look like a required session for the entire
+    # universe; use a majority quorum so isolated bad dates cannot invalidate
+    # every otherwise healthy symbol. With tiny test/custom universes, require
+    # at least two symbols (or all symbols when there is only one).
+    date_counts: dict[date, int] = {}
     for sym in valid_symbols:
-        session_dates.update(pd.DatetimeIndex(loaded_frames[sym].index).date)
+        for observed_date in set(pd.DatetimeIndex(loaded_frames[sym].index).date):
+            if observed_date <= session_date:
+                date_counts[observed_date] = date_counts.get(observed_date, 0) + 1
+    quorum = max(1, (len(valid_symbols) + 1) // 2)
+    session_dates = {d for d, count in date_counts.items() if count >= quorum}
     for sym in list(valid_symbols):
         observed = set(pd.DatetimeIndex(loaded_frames[sym].index).date)
-        missing_sessions = sorted(d for d in session_dates if d <= session_date and d not in observed)
+        missing_sessions = sorted(d for d in session_dates if d not in observed)
         if missing_sessions:
             valid_symbols.remove(sym)
             missing_symbols.append(sym)
