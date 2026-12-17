@@ -25,8 +25,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -249,16 +250,85 @@ def _load_portfolio_summary(portfolio_id: str) -> dict:
     orders = OrderRepository(db).list(portfolio_id=portfolio_id)
     transactions = TransactionRepository(db).list(portfolio_id=portfolio_id)
     snapshots = PortfolioSnapshotRepository(db).list(portfolio_id=portfolio_id)
+    positions_data = [_to_dict(p) for p in positions]
+    mtm = _calculate_portfolio_mark_to_market(_to_dict(portfolio), positions_data)
 
     summary: dict = {
         "portfolio_id": portfolio_id,
         "portfolio": _to_dict(portfolio),
-        "positions": [_to_dict(p) for p in positions],
+        "positions": positions_data,
         "orders": [_to_dict(o) for o in orders],
         "transactions": [_to_dict(t) for t in transactions],
         "snapshots": [_to_dict(s) for s in snapshots],
+        "mark_to_market": mtm,
     }
     return summary
+
+
+def _calculate_portfolio_mark_to_market(portfolio: dict, positions: list[dict]) -> dict:
+    """Mark open positions to the latest available cached close."""
+    from config import load_strategy
+    from data.loader import get_loader
+
+    today = date.today()
+    loader = get_loader()
+    strategy = load_strategy()
+    max_stale_days = int(strategy.get("data", {}).get("max_stale_days", 5))
+    open_positions = [p for p in positions if not p.get("exit_date")]
+    realized_pnl = sum(float(p.get("realized_pnl") or 0) for p in positions if p.get("exit_date"))
+    unrealized_pnl = 0.0
+    marks: list[dict] = []
+    missing: list[str] = []
+
+    for position in open_positions:
+        symbol = str(position.get("symbol") or "")
+        try:
+            frame = loader.load_ohlcv(symbol, today - timedelta(days=30), today)
+            if frame is None or frame.empty:
+                raise ValueError("no cached market data")
+            frame = frame.sort_index()
+            mark_date = frame.index[-1].date()
+            mark_price = float(frame.iloc[-1]["close"])
+            if not math.isfinite(mark_price) or mark_price <= 0:
+                raise ValueError("invalid latest close")
+            age_days = (today - mark_date).days
+            if age_days > max_stale_days:
+                raise ValueError(f"latest close {mark_date} is stale")
+        except Exception as exc:  # noqa: BLE001
+            missing.append(f"{symbol}: {exc}")
+            continue
+
+        entry = float(position["entry_price"])
+        shares = int(position["shares"])
+        direction = str(position.get("direction", "LONG")).upper()
+        pnl = (mark_price - entry) * shares
+        if direction == "SHORT":
+            pnl = -pnl
+        unrealized_pnl += pnl
+        marks.append({
+            "symbol": symbol,
+            "direction": direction,
+            "shares": shares,
+            "entry_price": entry,
+            "mark_price": mark_price,
+            "as_of": mark_date.isoformat(),
+            "market_value": mark_price * shares,
+            "unrealized_pnl": round(pnl, 2),
+        })
+
+    initial_capital = float(portfolio.get("initial_capital") or 0)
+    complete = not missing
+    as_of = min((m["as_of"] for m in marks), default=None)
+    return {
+        "current_capital": round(initial_capital + realized_pnl + unrealized_pnl, 2) if complete else None,
+        "initial_capital": initial_capital,
+        "realized_pnl": round(realized_pnl, 2),
+        "unrealized_pnl": round(unrealized_pnl, 2),
+        "complete": complete,
+        "as_of": as_of,
+        "marks": marks,
+        "missing_prices": missing,
+    }
 
 
 def cmd_paper_positions_db(args: argparse.Namespace) -> int:
@@ -359,10 +429,27 @@ def cmd_paper_portfolio(args: argparse.Namespace) -> int:
         return 1
 
     portfolio = summary.get("portfolio") or {}
+    mtm = summary.get("mark_to_market") or {}
+    currency = portfolio.get("currency", "")
+    currency_prefix = "₹" if currency == "INR" else f"{currency} "
     print(f"Paper portfolio — {portfolio_id}")
     print(f"  Name:            {portfolio.get('name', '-')}")
     print(f"  Type:            {portfolio.get('type', '-')}")
     print(f"  Initial capital: {portfolio.get('initial_capital', '-')}")
+    current_capital = mtm.get("current_capital")
+    current_display = f"{currency_prefix}{current_capital:,.2f}" if current_capital is not None else "Unavailable"
+    unrealized = float(mtm.get("unrealized_pnl", 0) or 0)
+    unrealized_display = (
+        f"-{currency_prefix}{abs(unrealized):,.2f}"
+        if unrealized < 0
+        else f"{currency_prefix}{unrealized:,.2f}"
+    )
+    print(f"  Current capital: {current_display}")
+    print(f"  Unrealized P&L:  {unrealized_display}")
+    if mtm.get("as_of"):
+        print(f"  Marks as of:     {mtm['as_of']}")
+    if mtm.get("missing_prices"):
+        print(f"  Missing marks:   {'; '.join(mtm['missing_prices'])}")
     print(f"  Currency:        {portfolio.get('currency', '-')}")
     print(f"  Positions:       {len(summary.get('positions') or [])}")
     print(f"  Orders:          {len(summary.get('orders') or [])}")
