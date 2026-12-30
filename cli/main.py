@@ -306,9 +306,11 @@ def _calculate_portfolio_mark_to_market(portfolio: dict, positions: list[dict]) 
             pnl = -pnl
         unrealized_pnl += pnl
         marks.append({
+            "order_id": position.get("order_id"),
             "symbol": symbol,
             "direction": direction,
             "shares": shares,
+            "entry_date": position.get("entry_date"),
             "entry_price": entry,
             "mark_price": mark_price,
             "as_of": mark_date.isoformat(),
@@ -421,6 +423,18 @@ def cmd_paper_portfolio(args: argparse.Namespace) -> int:
     summary = _load_portfolio_summary(portfolio_id)
 
     if getattr(args, "format", "text") == "json":
+        if getattr(args, "detail", False):
+            order_status = {
+                order.get("id"): order.get("status", "-")
+                for order in summary.get("orders", [])
+            }
+            summary["position_details"] = [
+                {
+                    **mark,
+                    "order_status": order_status.get(mark.get("order_id"), "-"),
+                }
+                for mark in summary.get("mark_to_market", {}).get("marks", [])
+            ]
         _print_json(summary)
         return 0
 
@@ -454,6 +468,26 @@ def cmd_paper_portfolio(args: argparse.Namespace) -> int:
     print(f"  Positions:       {len(summary.get('positions') or [])}")
     print(f"  Orders:          {len(summary.get('orders') or [])}")
     print(f"  Trades:          {len(summary.get('transactions') or [])}")
+    marks = mtm.get("marks") or []
+    if getattr(args, "detail", False) and marks:
+        order_status = {
+            order.get("id"): order.get("status", "-")
+            for order in summary.get("orders", [])
+        }
+        print("\nOpen positions — mark-to-market")
+        print("  Symbol       Side   Qty  Order    Entry       Latest      P&L")
+        for mark in marks:
+            pnl = float(mark["unrealized_pnl"])
+            pnl_display = (
+                f"-{currency_prefix}{abs(pnl):,.2f}"
+                if pnl < 0 else f"{currency_prefix}{pnl:,.2f}"
+            )
+            print(
+                f"  {mark['symbol']:12s} {mark['direction']:5s} "
+                f"{mark['shares']:4d} {order_status.get(mark.get('order_id'), '-'):8s} "
+                f"{currency_prefix}{mark['entry_price']:>9,.2f} "
+                f"{currency_prefix}{mark['mark_price']:>9,.2f} {pnl_display:>14s}"
+            )
     return 0
 
 
@@ -1108,17 +1142,18 @@ def cmd_regime(args: argparse.Namespace) -> int:
     import pandas as pd
 
     # Get historical data for regime classification
-    from data.cache import load_ohlcv
+    from data.loader import load_ohlcv
     from data.universe import load_universe
     from datetime import date
 
-    symbols = args.symbols if args.symbols else load_universe()
+    symbols = args.symbols if args.symbols else load_universe().to_nse_symbols()
     scan_date = _resolve_date(args.date)
+    history_start = scan_date - timedelta(days=365)
 
     regime_results = []
     for symbol in symbols:
         try:
-            df = load_ohlcv(symbol, scan_date, scan_date)
+            df = load_ohlcv(symbol, history_start, scan_date)
             if df is None or df.empty:
                 continue
             regime = classify_regime(df, RegimeConfig())
@@ -1210,6 +1245,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_portfolio = paper_sub.add_parser("portfolio", help="Show paper portfolio summary")
     p_portfolio.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
+    p_portfolio.add_argument("--detail", action="store_true", help="Show per-position mark-to-market P&L")
     p_portfolio.add_argument("--format", choices=["text", "json"], default="text")
     p_portfolio.set_defaults(func=cmd_paper_portfolio)
 

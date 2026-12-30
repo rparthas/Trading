@@ -7,6 +7,7 @@ import pytest
 
 from config.models import RegimeConfig
 from data.regime import classify_regime
+from cli.main import build_parser
 
 
 @pytest.fixture
@@ -27,6 +28,45 @@ def sample_df() -> pd.DataFrame:
 
 
 class TestMarketRegime:
+    def test_regime_classify_cli_loads_data_from_loader(self, monkeypatch, capsys):
+        import data.loader
+
+        monkeypatch.setattr(data.loader, "load_ohlcv", lambda *args: pd.DataFrame())
+        args = build_parser().parse_args(["regime", "classify", "--symbols", "TEST"])
+
+        assert args.func(args) == 0
+        assert "Symbols classified: 0" in capsys.readouterr().out
+
+    def test_regime_cli_uses_all_universe_symbols_when_unspecified(self, monkeypatch):
+        import data.loader
+        import data.universe
+
+        loaded = []
+        monkeypatch.setattr(data.universe, "load_universe", lambda: type(
+            "UniverseStub", (), {"to_nse_symbols": lambda self: ["AAA", "BBB"]}
+        )())
+        monkeypatch.setattr(data.loader, "load_ohlcv", lambda symbol, start, end: loaded.append(symbol) or pd.DataFrame())
+        args = build_parser().parse_args(["regime", "classify"])
+
+        assert args.func(args) == 0
+        assert loaded == ["AAA", "BBB"]
+
+    def test_regime_cli_loads_history_ending_on_requested_date(self, monkeypatch):
+        import data.loader
+
+        requested = []
+        monkeypatch.setattr(
+            data.loader,
+            "load_ohlcv",
+            lambda symbol, start, end: requested.append((symbol, start, end)) or pd.DataFrame(),
+        )
+        args = build_parser().parse_args([
+            "regime", "classify", "--symbols", "CUSTOM", "--date", "2026-06-30"
+        ])
+
+        assert args.func(args) == 0
+        assert requested == [("CUSTOM", date(2025, 6, 30), date(2026, 6, 30))]
+
     def test_classify_bullish(self, sample_df):
         regime = classify_regime(sample_df, RegimeConfig())
         assert regime.regime in ["bullish", "bearish", "sideways", "high_volatility", "low_volatility"]
