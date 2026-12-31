@@ -25,6 +25,8 @@ UUID-based IDs and foreign key constraints.
 from __future__ import annotations
 
 import sqlite3
+import json
+import hashlib
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -34,7 +36,7 @@ from typing import Any, Iterator
 
 DATABASE_PATH = Path(__file__).resolve().parent.parent / "data" / "db" / "trading.db"
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 5
 
 BASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -287,6 +289,26 @@ CREATE INDEX IF NOT EXISTS idx_daily_run_states_idempotency_key ON daily_run_sta
 -- Add start_capital column to experiment_runs if it doesn't exist
 -- SQLite doesn't support IF NOT EXISTS for ALTER TABLE ADD COLUMN
 -- So we use a conditional approach via PRAGMA
+""",
+    4: """
+CREATE TABLE IF NOT EXISTS detector_observations (
+    id TEXT PRIMARY KEY,
+    observation_id TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES trading_runs(id),
+    scan_id TEXT NOT NULL REFERENCES scan_results(id),
+    detector_version TEXT,
+    config_version TEXT,
+    data_revision TEXT,
+    available_at TEXT,
+    source_bar_refs TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_detector_observations_run ON detector_observations(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_detector_observations_scan ON detector_observations(scan_id, id);
+""",
+    5: """
+ALTER TABLE signal_evaluations ADD COLUMN evidence_ids TEXT NOT NULL DEFAULT '[]';
 """,
 }
 
@@ -956,16 +978,18 @@ class SignalEvaluationRepository:
         value: str | None = None,
         threshold: str | None = None,
         message: str | None = None,
+        evidence_ids: list[str] | tuple[str, ...] = (),
     ) -> str:
         signal_id = f"sig:{uuid.uuid4()}"
         with self.db.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO signal_evaluations (
-                    id, run_id, symbol, gate_name, gate_type, passed, value, threshold, message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    id, run_id, symbol, gate_name, gate_type, passed, value, threshold, message, evidence_ids
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (signal_id, run_id, symbol, gate_name, gate_type, int(passed), value, threshold, message),
+                (signal_id, run_id, symbol, gate_name, gate_type, int(passed), value, threshold, message,
+                 json.dumps(list(evidence_ids), separators=(",", ":"))),
             )
         return signal_id
 
@@ -1117,6 +1141,65 @@ class AuditEventRepository:
                 query += " WHERE " + " AND ".join(clauses)
             query += " ORDER BY timestamp DESC, id"
             return conn.execute(query, params).fetchall()
+
+
+class DetectorObservationRepository:
+    """Persistence boundary for typed ``PatternSchema`` detector records."""
+
+    def __init__(self, db: Database | None = None) -> None:
+        self.db = db or get_db()
+
+    def save(self, record: Any, *, run_id: str, scan_id: str) -> str:
+        from patterns.schema import PatternSchema
+
+        if not isinstance(record, PatternSchema):
+            raise TypeError("record must be a PatternSchema")
+        if not run_id or not scan_id:
+            raise ValueError("detector observations must link to both a run and scan")
+        observation = record.observation
+        provenance = record.provenance
+        record_payload = f"{run_id}\0{scan_id}\0{record.to_json()}"
+        record_id = "detector_" + hashlib.sha256(record_payload.encode("utf-8")).hexdigest()[:24]
+        refs = json.dumps({"keys": observation.source_bar_keys, "range": observation.source_bar_range},
+                          sort_keys=True, separators=(",", ":"))
+        with self.db.transaction(immediate=True) as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO detector_observations
+                (id, observation_id, run_id, scan_id, detector_version, config_version, data_revision,
+                 available_at, source_bar_refs, record_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (record_id, observation.id, run_id, scan_id, provenance.detector_version,
+                 provenance.config_version, provenance.data_revision,
+                 provenance.available_at.isoformat() if provenance.available_at else None,
+                 refs, record.to_json()),
+            )
+        return record_id
+
+    def get(self, record_id: str) -> Any | None:
+        from patterns.schema import PatternSchema
+
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT record_json FROM detector_observations WHERE id = ?", (record_id,)).fetchone()
+        return PatternSchema.from_json(row["record_json"]) if row else None
+
+    def list(self, *, run_id: str | None = None, scan_id: str | None = None) -> list[Any]:
+        from patterns.schema import PatternSchema
+
+        clauses: list[str] = []
+        params: list[str] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if scan_id is not None:
+            clauses.append("scan_id = ?")
+            params.append(scan_id)
+        query = "SELECT record_json FROM detector_observations"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY id"
+        with self.db.transaction() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [PatternSchema.from_json(row["record_json"]) for row in rows]
 
 
 # Global database instance

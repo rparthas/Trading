@@ -93,4 +93,5 @@ def build_trade_plan(analysis: TradeAnalysis, cfg: dict) -> TradePlan | None:
         strategy_version=cfg.get("version", "1.0.0"),
         data_timestamp=datetime.now(),
         scan_date=analysis.scan_date,
+        pattern_observation_id=analysis.pattern_observation_id,
     )

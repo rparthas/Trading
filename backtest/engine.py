@@ -29,6 +29,8 @@ class BacktestTrade:
     pnl_pct: float
     exit_reason: str
     holding_days: int
+    pattern_observation_id: str | None = None
+    signal_date: date | None = None
 
     def to_dict(self) -> dict:
         """Convert to a JSON-serializable dict."""
@@ -47,6 +49,8 @@ class BacktestTrade:
             "pnl_pct": self.pnl_pct,
             "exit_reason": self.exit_reason,
             "holding_days": self.holding_days,
+            "pattern_observation_id": self.pattern_observation_id,
+            "signal_date": self.signal_date.isoformat() if self.signal_date else None,
         }
 
 
@@ -150,6 +154,8 @@ def run_backtest(
                     pnl_pct=pnl / (pos["entry_price"] * pos["shares"]) * 100 if pos["shares"] else 0,
                     exit_reason=reason,
                     holding_days=(scan_date - pos["entry_date"]).days,
+                    pattern_observation_id=pos.get("pattern_observation_id"),
+                    signal_date=pos.get("signal_date"),
                 )
             )
         open_positions = still_open
@@ -204,6 +210,8 @@ def run_backtest(
                     "target": plan.target,
                     "shares": shares,
                     "max_exit_date": next_ts + pd.Timedelta(days=max_holding),
+                    "pattern_observation_id": analysis.pattern_observation_id,
+                    "signal_date": analysis.scan_date,
                 }
             )
             slots -= 1
@@ -240,6 +248,8 @@ def run_backtest(
                     pnl_pct=pnl / (pos["entry_price"] * pos["shares"]) * 100 if pos["shares"] else 0,
                     exit_reason="end_of_backtest",
                     holding_days=(exit_date - pos["entry_date"]).days,
+                    pattern_observation_id=pos.get("pattern_observation_id"),
+                    signal_date=pos.get("signal_date"),
                 )
             )
 

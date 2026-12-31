@@ -38,6 +38,7 @@ def generate_candidates(
                 "symbol": plan.symbol,
                 "direction": plan.direction.value if hasattr(plan.direction, "value") else str(plan.direction),
                 "pattern": plan.pattern,
+                "pattern_observation_id": getattr(plan, "pattern_observation_id", None),
                 "prior_trend": plan.prior_trend,
                 "entry": float(plan.entry),
                 "stop": float(plan.stop),

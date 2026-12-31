@@ -32,6 +32,7 @@ class GateResult(BaseModel):
     value: Any = None
     threshold: Any = None
     message: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
 
 
 class PatternResult(BaseModel):
@@ -72,6 +73,7 @@ class TradePlan(BaseModel):
     strategy_version: str = "1.0.0"
     data_timestamp: datetime | None = None
     scan_date: date | None = None
+    pattern_observation_id: str | None = None
 
 
 class TradeAnalysis(BaseModel):
@@ -82,6 +84,8 @@ class TradeAnalysis(BaseModel):
     gate_results: list[GateResult] = Field(default_factory=list)
     trade_plan: TradePlan | None = None
     rejection: RejectionReason | None = None
+    pattern_observation_id: str | None = None
+    pattern_observation: dict[str, Any] | None = None
 
 
 class ScanResult(BaseModel):
@@ -91,5 +95,6 @@ class ScanResult(BaseModel):
     qualified: list[TradePlan] = Field(default_factory=list)
     rejected: list[RejectionReason] = Field(default_factory=list)
     no_pattern: list[str] = Field(default_factory=list)
+    analysis_details: list[dict[str, Any]] = Field(default_factory=list)
     strategy_version: str = "1.0.0"
     data_timestamp: datetime | None = None

@@ -11,11 +11,13 @@ from datetime import date
 from typing import Any
 
 from data.db import (
+    DetectorObservationRepository,
     ScanResultRepository,
     SignalEvaluationRepository,
     TradingRunRepository,
     get_db,
 )
+from patterns.schema import PatternSchema
 
 
 def persist_decisions(
@@ -57,6 +59,7 @@ def persist_decisions(
     run_repo = TradingRunRepository(get_db())
     scan_repo = ScanResultRepository(get_db())
     sig_repo = SignalEvaluationRepository(get_db())
+    observation_repo = DetectorObservationRepository(get_db())
 
     run_id = run_repo.start(
         run_date=session_date,
@@ -67,34 +70,71 @@ def persist_decisions(
 
     recorded_scan_rows = 0
     if scan_result is not None:
-        for symbol_plan in getattr(scan_result, "qualified", []):
-            scan_repo.record(
-                run_id=run_id,
-                symbol=symbol_plan.symbol,
-                scan_date=session_date,
-                decision="TRADE",
-                pattern=symbol_plan.pattern,
-                direction=str(symbol_plan.direction),
-                entry=symbol_plan.entry,
-                stop=symbol_plan.stop,
-                target=symbol_plan.target,
-                rr=symbol_plan.rr,
-            )
-            recorded_scan_rows += 1
-        for symbol_plan in getattr(scan_result, "no_pattern", []):
-            scan_repo.record(
-                run_id=run_id,
-                symbol=symbol_plan,
-                scan_date=session_date,
-                decision="NO_TRADE",
-                pattern=None,
-                direction=None,
-                entry=None,
-                stop=None,
-                target=None,
-                rr=None,
-            )
-            recorded_scan_rows += 1
+        details = getattr(scan_result, "analysis_details", [])
+        if details:
+            for analysis in details:
+                plan = analysis.get("trade_plan") or {}
+                scan_id = scan_repo.record(
+                    run_id=run_id,
+                    symbol=analysis["symbol"],
+                    scan_date=session_date,
+                    decision=analysis.get("decision", "NO_TRADE"),
+                    pattern=analysis.get("pattern"),
+                    direction=plan.get("direction"),
+                    entry=plan.get("entry"),
+                    stop=plan.get("stop"),
+                    target=plan.get("target"),
+                    rr=plan.get("rr"),
+                )
+                serialized_observation = analysis.get("pattern_observation")
+                if serialized_observation:
+                    observation_repo.save(
+                        PatternSchema.model_validate(serialized_observation),
+                        run_id=run_id,
+                        scan_id=scan_id,
+                    )
+                for gate in analysis.get("gate_results", []):
+                    sig_repo.record(
+                        run_id=run_id,
+                        symbol=analysis["symbol"],
+                        gate_name=gate.get("gate", ""),
+                        gate_type=gate.get("gate_type", ""),
+                        passed=bool(gate.get("passed", False)),
+                        value=str(gate.get("value")) if gate.get("value") is not None else None,
+                        threshold=str(gate.get("threshold")) if gate.get("threshold") is not None else None,
+                        message=gate.get("message"),
+                        evidence_ids=gate.get("evidence_ids", ()),
+                    )
+                recorded_scan_rows += 1
+        else:
+            for symbol_plan in getattr(scan_result, "qualified", []):
+                scan_repo.record(
+                    run_id=run_id,
+                    symbol=symbol_plan.symbol,
+                    scan_date=session_date,
+                    decision="TRADE",
+                    pattern=symbol_plan.pattern,
+                    direction=str(symbol_plan.direction),
+                    entry=symbol_plan.entry,
+                    stop=symbol_plan.stop,
+                    target=symbol_plan.target,
+                    rr=symbol_plan.rr,
+                )
+                recorded_scan_rows += 1
+            for symbol_plan in getattr(scan_result, "no_pattern", []):
+                scan_repo.record(
+                    run_id=run_id,
+                    symbol=symbol_plan,
+                    scan_date=session_date,
+                    decision="NO_TRADE",
+                    pattern=None,
+                    direction=None,
+                    entry=None,
+                    stop=None,
+                    target=None,
+                    rr=None,
+                )
+                recorded_scan_rows += 1
 
     if gate_evaluations:
         for eval_item in gate_evaluations:
@@ -107,6 +147,7 @@ def persist_decisions(
                 value=str(eval_item.get("value")) if eval_item.get("value") is not None else None,
                 threshold=str(eval_item.get("threshold")) if eval_item.get("threshold") is not None else None,
                 message=eval_item.get("message"),
+                evidence_ids=eval_item.get("evidence_ids", ()),
             )
 
     return {

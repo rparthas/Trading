@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date
+import json
+import math
+from datetime import date, datetime, time, timezone
 
 import pandas as pd
 
@@ -20,7 +22,19 @@ from patterns.detect import detect_best_pattern
 from patterns.dow import detect_dow_patterns
 from patterns.support_resistance import find_support_resistance_zones, stop_aligned
 from patterns.trend import detect_prior_trend
-from patterns.volume import volume_confirmed, volume_ratio
+from patterns.volume import volume_ratio
+from patterns.schema import (
+    Evidence,
+    EvidenceStatus,
+    Feature,
+    Observation,
+    PatternSchema,
+    PatternStatus,
+    Provenance,
+    Reason,
+    ReasonCode,
+    from_pattern_result,
+)
 from strategy.risk import calc_rr, calc_target_from_sr
 
 
@@ -74,6 +88,34 @@ def _zone_for_level(zones: list[tuple[float, float]], level: float | None) -> tu
     return (level * 0.995, level * 1.005)
 
 
+def _attach_gate_evidence(schema: PatternSchema, gates: list[GateResult]) -> tuple[PatternSchema, list[GateResult]]:
+    """Link every evaluated gate to deterministic, typed evidence."""
+    features = list(schema.features)
+    evidence = list(schema.evidence)
+    linked: list[GateResult] = []
+    for gate in gates:
+        detail = {
+            "passed": gate.passed,
+            "value": gate.value,
+            "threshold": gate.threshold,
+            "message": gate.message,
+        }
+        feature = Feature(
+            name=f"qualification_gate:{gate.gate}",
+            value=json.dumps(detail, sort_keys=True, separators=(",", ":"), default=str),
+            unit="gate_result",
+        )
+        item = Evidence(
+            feature_id=feature.id,
+            source="strategy_qualification",
+            detail=f"{gate.gate}: {'passed' if gate.passed else 'failed'}; {gate.message}",
+        )
+        features.append(feature)
+        evidence.append(item)
+        linked.append(gate.model_copy(update={"evidence_ids": [item.id]}))
+    return schema.model_copy(update={"features": tuple(features), "evidence": tuple(evidence)}), linked
+
+
 def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> TradeAnalysis:
     """Run all qualification gates and return TradeAnalysis."""
     gate_results: list[GateResult] = []
@@ -113,7 +155,66 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
         )
     )
     if pattern is None:
-        return _reject(symbol, scan_date, gate_results, None, "no recognizable pattern")
+        latest = df.iloc[-1]
+        observation_date = df.index[-1]
+        timestamp = datetime.combine(scan_date, time.max, tzinfo=timezone.utc)
+        feature = Feature(name="pattern_detected", value=False)
+        evidence = Evidence(
+            feature_id=feature.id,
+            source="baseline_candle_detector",
+            detail="no recognizable baseline pattern at the completed as-of bar",
+            status=EvidenceStatus.CONFIRMED,
+        )
+        no_pattern = PatternSchema(
+            observation=Observation(
+                pattern="no_pattern",
+                direction=Direction.NEUTRAL,
+                strength=0.0,
+                candle_index=len(df) - 1,
+                entry_reference=float(latest["close"]),
+                stop_reference=float(latest["close"]),
+                feature_ids=(feature.id,),
+                evidence_ids=(evidence.id,),
+                source_bar_keys=(str(observation_date),),
+                source_bar_range=(len(df) - 1, len(df) - 1),
+                status=PatternStatus.REJECTED,
+                reasons=(Reason(code=ReasonCode.OTHER, message="no recognizable pattern", field="pattern"),),
+            ),
+            features=(feature,),
+            evidence=(evidence,),
+            provenance=Provenance(
+                source="baseline_candle_detector",
+                detector_version="legacy-v1",
+                config_version=str(cfg.get("version", "1.0.0")),
+                observed_at=timestamp,
+                available_at=timestamp,
+            ),
+        )
+        no_pattern, gate_results = _attach_gate_evidence(no_pattern, gate_results)
+        return _reject(
+            symbol, scan_date, gate_results, None, "no recognizable pattern",
+            pattern_observation=no_pattern,
+        )
+
+    scan_timestamp = datetime.combine(scan_date, time.max, tzinfo=timezone.utc)
+    bar_count = 3 if pattern.pattern in {"morning_star", "evening_star"} else 2 if pattern.pattern in {
+        "bullish_engulfing", "bearish_engulfing", "bullish_harami", "bearish_harami",
+        "piercing_pattern", "dark_cloud_cover",
+    } else 1
+    source_keys = tuple(str(value) for value in df.index[-min(bar_count, len(df)):])
+    baseline_schema = from_pattern_result(
+        pattern,
+        source="baseline_candle_detector",
+        strategy_version=str(cfg.get("version", "1.0.0")),
+        data_timestamp=scan_timestamp,
+        observed_at=scan_timestamp,
+        available_at=scan_timestamp,
+        detector_version="legacy-v1",
+        config_version=str(cfg.get("version", "1.0.0")),
+        source_bar_keys=source_keys,
+        source_bar_range=(max(0, len(df) - len(source_keys)), len(df) - 1),
+        candle_index=len(df) - 1,
+    )
 
     prior_trend = detect_prior_trend(df)
     pattern_cfg = cfg.get("patterns", {}).get(pattern.pattern, {})
@@ -132,24 +233,39 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
     vol_cfg = cfg.get("volume", {})
     vol_period = vol_cfg.get("average_period", 10)
     vol_min = vol_cfg.get("minimum_ratio", 1.0)
-    vol_ratio = volume_ratio(df, vol_period)
-    vol_ok = volume_confirmed(df, vol_period, vol_min)
+    volume_available = "volume" in df.columns and len(df) >= 2
+    try:
+        vol_ratio_value = volume_ratio(df, vol_period) if volume_available else float("nan")
+    except (TypeError, ValueError, KeyError):
+        vol_ratio_value = float("nan")
+    vol_ratio = vol_ratio_value if math.isfinite(vol_ratio_value) else None
+    vol_ok = vol_ratio is not None and vol_ratio >= vol_min
     previous_pattern_ratio = None
     if vol_cfg.get("confirm_both_pattern_days") and len(df) >= 2:
-        prev_avg = df["volume"].iloc[-(vol_period + 1) : -1].mean()
-        previous_pattern_ratio = float(df["volume"].iloc[-2]) / prev_avg if prev_avg > 0 else 0.0
-        vol_ok = vol_ok and previous_pattern_ratio >= vol_min
+        if "volume" in df.columns:
+            try:
+                prev_avg = float(df["volume"].iloc[-(vol_period + 1) : -1].mean())
+                pattern_day_volume = float(df["volume"].iloc[-2])
+                if math.isfinite(prev_avg) and math.isfinite(pattern_day_volume) and prev_avg > 0:
+                    previous_pattern_ratio = pattern_day_volume / prev_avg
+            except (TypeError, ValueError):
+                previous_pattern_ratio = None
+        vol_ok = vol_ok and previous_pattern_ratio is not None and previous_pattern_ratio >= vol_min
     volume_value = {
-        "latest_ratio": round(vol_ratio, 3),
+        "latest_ratio": round(vol_ratio, 3) if vol_ratio is not None else None,
         "previous_pattern_day_ratio": (
             round(previous_pattern_ratio, 3) if previous_pattern_ratio is not None else None
         ),
     }
     failed_volume_days = []
-    if vol_ratio < vol_min:
+    if vol_ratio is None:
+        failed_volume_days.append("latest ratio unavailable")
+    elif vol_ratio < vol_min:
         failed_volume_days.append(f"latest day {vol_ratio:.2f}x")
     if previous_pattern_ratio is not None and previous_pattern_ratio < vol_min:
         failed_volume_days.append(f"previous pattern day {previous_pattern_ratio:.2f}x")
+    elif vol_cfg.get("confirm_both_pattern_days") and previous_pattern_ratio is None:
+        failed_volume_days.append("previous pattern day ratio unavailable")
     volume_message = (
         "volume confirmed" if vol_ok else
         f"volume insufficient ({', '.join(failed_volume_days)}; minimum {vol_min:.2f}x)"
@@ -271,8 +387,12 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
     )
 
     failed = _first_failed_mandatory(gate_results)
+    pattern_observation, gate_results = _attach_gate_evidence(baseline_schema, gate_results)
     if failed:
-        return _reject(symbol, scan_date, gate_results, pattern, failed.message, failed.gate)
+        return _reject(
+            symbol, scan_date, gate_results, pattern, failed.message, failed.gate,
+            pattern_observation=pattern_observation,
+        )
 
     return TradeAnalysis(
         symbol=symbol,
@@ -282,6 +402,8 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
         gate_results=gate_results,
         trade_plan=None,
         rejection=None,
+        pattern_observation_id=pattern_observation.observation.id,
+        pattern_observation=pattern_observation.model_dump(mode="json"),
     )
 
 
@@ -292,6 +414,7 @@ def _reject(
     pattern,
     message: str,
     failed_gate: str = "pattern_detected",
+    pattern_observation: PatternSchema | None = None,
 ) -> TradeAnalysis:
     return TradeAnalysis(
         symbol=symbol,
@@ -306,4 +429,6 @@ def _reject(
             message=message,
             gate_results=gate_results,
         ),
+        pattern_observation_id=pattern_observation.observation.id if pattern_observation else None,
+        pattern_observation=pattern_observation.model_dump(mode="json") if pattern_observation else None,
     )

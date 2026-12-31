@@ -73,9 +73,20 @@ def scan_universe(
     qualified: list = []
     rejected: list = []
     no_pattern: list[str] = []
+    analysis_details: list[dict] = []
 
     for symbol in symbols:
         analysis = analyze_stock(symbol, scan_date, cfg=cfg, loader=loader)
+        analysis_details.append({
+            "symbol": symbol,
+            "decision": analysis.decision.value,
+            "pattern": analysis.pattern.pattern if analysis.pattern else None,
+            "pattern_observation_id": analysis.pattern_observation_id,
+            "pattern_observation": analysis.pattern_observation,
+            "gate_results": [gate.model_dump(mode="json") for gate in analysis.gate_results],
+            "rejection": analysis.rejection.model_dump(mode="json") if analysis.rejection else None,
+            "trade_plan": analysis.trade_plan.model_dump(mode="json") if analysis.trade_plan else None,
+        })
         if analysis.pattern is None:
             no_pattern.append(symbol)
         elif analysis.decision == Decision.TRADE and analysis.trade_plan:
@@ -90,6 +101,7 @@ def scan_universe(
         qualified=qualified,
         rejected=rejected,
         no_pattern=no_pattern,
+        analysis_details=analysis_details,
         strategy_version=cfg.get("version", "1.0.0"),
         data_timestamp=datetime.now(),
     )
