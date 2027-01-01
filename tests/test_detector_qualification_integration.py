@@ -9,6 +9,9 @@ from backtest.engine import run_backtest
 from strategy.scanner import analyze_stock, scan_universe
 from strategy.stages.generate_candidates import generate_candidates
 from strategy.stages.persist_decisions import persist_decisions
+from strategy.qualification import BASELINE_POLICY, FEATURE_POLICY, _qualification_pattern
+from patterns.schema import Evidence, Feature, Observation, PatternSchema, Provenance
+from models.trade import Direction
 
 
 def _hammer_data():
@@ -100,3 +103,102 @@ def test_paper_scan_and_backtest_share_observation_and_next_session_entry():
     assert trade.pattern_observation_id == direct.pattern_observation_id
     assert trade.entry_date == next_dates[0].date()
     assert trade.entry_date > signal_date
+
+
+def test_policy_selection_keeps_baseline_default_and_rejects_unknown():
+    bars = _hammer_data()
+    cfg = load_strategy()
+    assert cfg.get("strategy_policy", BASELINE_POLICY) == BASELINE_POLICY
+    legacy, policy = _qualification_pattern(bars, cfg, bars.index[-1].date())
+    assert policy == BASELINE_POLICY
+    assert legacy is not None
+    cfg["strategy_policy"] = "not-a-policy"
+    import pytest
+    with pytest.raises(ValueError, match="unknown strategy_policy"):
+        _qualification_pattern(bars, cfg, bars.index[-1].date())
+
+
+def test_feature_policy_candidates_are_as_of_and_candidate_comparison_is_deterministic():
+    # A compact rising series creates confirmed swings and an HH/HL structure.
+    dates = pd.bdate_range("2025-01-01", periods=30)
+    close = [100 + (i // 3) * 2 + (i % 3) * .2 for i in range(len(dates))]
+    bars = pd.DataFrame({"open": close, "high": [x + 1 for x in close],
+                         "low": [x - 1 for x in close], "close": close,
+                         "volume": [1000] * len(close)}, index=dates)
+    # Add alternating confirmed local extrema with progressively higher lows/highs.
+    for i in range(2, 24, 2):
+        bars.iloc[i, bars.columns.get_loc("high")] = close[i] + 3
+        bars.iloc[i, bars.columns.get_loc("low")] = close[i] - 0.5
+    as_of = dates[-3].date()
+    feature_cfg = load_strategy()
+    feature_cfg["strategy_policy"] = FEATURE_POLICY
+    first, policy = _qualification_pattern(bars, feature_cfg, as_of)
+    changed_future = bars.copy()
+    changed_future.loc[dates[-2]:, ["open", "high", "low", "close"]] *= 5
+    second, _ = _qualification_pattern(changed_future, feature_cfg, as_of)
+    assert policy == FEATURE_POLICY
+    assert (first.pattern, first.direction, first.stop_reference) == (
+        second.pattern, second.direction, second.stop_reference
+    ) if first and second else first is second
+
+    # Feature policy still compares against the legacy candidate deterministically.
+    legacy_cfg = load_strategy()
+    legacy_cfg["strategy_policy"] = BASELINE_POLICY
+    legacy, _ = _qualification_pattern(bars.loc[:pd.Timestamp(as_of)], legacy_cfg, as_of)
+    feature_cfg = load_strategy()
+    feature_cfg["strategy_policy"] = FEATURE_POLICY
+    feature, _ = _qualification_pattern(bars.loc[:pd.Timestamp(as_of)], feature_cfg, as_of)
+    baseline_symbols = {legacy.pattern} if legacy else set()
+    feature_symbols = {feature.pattern} if feature else set()
+    assert feature_symbols >= baseline_symbols
+    assert feature is not None
+
+
+def test_feature_policy_uses_causal_zone_and_pullback_candidates(monkeypatch):
+    import strategy.qualification as qualification
+
+    bars = _hammer_data()
+    as_of = bars.index[-1].date()
+
+    def observation(name, direction, features):
+        typed_features = tuple(Feature(name=key, value=value) for key, value in features)
+        evidence = tuple(Evidence(feature_id=item.id, source="test", status="confirmed") for item in typed_features)
+        return PatternSchema(
+            observation=Observation(
+                pattern=name, direction=direction, strength=1, candle_index=len(bars) - 1,
+                entry_reference=float(bars.iloc[-1]["close"]), stop_reference=60,
+                feature_ids=tuple(item.id for item in typed_features),
+                evidence_ids=tuple(item.id for item in evidence),
+            ),
+            features=typed_features, evidence=evidence,
+            provenance=Provenance(source="test", observed_at=pd.Timestamp(as_of).to_pydatetime(),
+                                  available_at=pd.Timestamp(as_of).to_pydatetime()),
+        )
+
+    zone = observation("support_resistance_zone", Direction.LONG,
+                       (("zone_lower", 65.0), ("zone_upper", 75.0)))
+    pullback = observation("pullback_depth", Direction.LONG,
+                           (("impulse_start", 60.0), ("pullback_depth", 0.4)))
+    monkeypatch.setattr(qualification, "detect_best_pattern", lambda *_: None)
+    monkeypatch.setattr(qualification, "detect_structure_observations", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(qualification, "detect_lifecycle_observations", lambda *_args, **_kwargs: (zone, pullback))
+    cfg = load_strategy()
+    cfg["strategy_policy"] = FEATURE_POLICY
+    selected, _ = _qualification_pattern(bars, cfg, as_of)
+    assert selected.pattern == "pullback_depth"  # stable priority over a zone
+    assert selected.stop_reference == 60.0
+
+    monkeypatch.setattr(qualification, "detect_lifecycle_observations", lambda *_args, **_kwargs: (zone,))
+    selected, _ = _qualification_pattern(bars, cfg, as_of)
+    assert selected.pattern == "support_resistance_zone"
+    assert selected.stop_reference == 65.0
+
+    # Later evidence cannot qualify before its availability date.
+    late = pullback.model_copy(update={
+        "provenance": pullback.provenance.model_copy(update={
+            "available_at": pd.Timestamp(as_of + pd.Timedelta(days=1)).to_pydatetime()
+        })
+    })
+    monkeypatch.setattr(qualification, "detect_lifecycle_observations", lambda *_args, **_kwargs: (late,))
+    selected, _ = _qualification_pattern(bars, cfg, as_of)
+    assert selected is None

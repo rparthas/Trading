@@ -19,6 +19,8 @@ from models.trade import (
     TradeAnalysis,
 )
 from patterns.detect import detect_best_pattern
+from patterns.structure import detect_structure_observations
+from patterns.lifecycles import detect_lifecycle_observations
 from patterns.dow import detect_dow_patterns
 from patterns.support_resistance import find_support_resistance_zones, stop_aligned
 from patterns.trend import detect_prior_trend
@@ -36,6 +38,84 @@ from patterns.schema import (
     from_pattern_result,
 )
 from strategy.risk import calc_rr, calc_target_from_sr
+
+
+BASELINE_POLICY = "baseline-v1"
+FEATURE_POLICY = "detector-features-v1"
+
+
+def _qualification_pattern(df: pd.DataFrame, cfg: dict, scan_date: date):
+    """Select a causal policy candidate; baseline remains the explicit default."""
+    policy = cfg.get("strategy_policy", BASELINE_POLICY)
+    if policy == BASELINE_POLICY:
+        return detect_best_pattern(df, cfg), policy
+    if policy != FEATURE_POLICY:
+        raise ValueError(f"unknown strategy_policy: {policy}")
+
+    from patterns.asof import prepare_as_of_bars
+    df = prepare_as_of_bars(df, scan_date).bars
+
+    # Existing candle candidates retain priority. Experimental features add
+    # qualified directional candidates only when no candle result exists.
+    candle = detect_best_pattern(df, cfg)
+
+    structure = detect_structure_observations(df, as_of=scan_date)
+    lifecycle = detect_lifecycle_observations(df, as_of=scan_date)
+    observations = (*structure, *lifecycle)
+    allowed = {
+        "trend_structure", "protected_low_break", "protected_high_break", "bos_up", "bos_down",
+        "support_resistance_zone", "pullback_depth",
+    }
+    candidates = [item for item in observations
+                  if item.observation.pattern in allowed
+                  and item.observation.direction in {Direction.LONG, Direction.SHORT}
+                  and all(evidence.status == EvidenceStatus.CONFIRMED for evidence in item.evidence)
+                  and item.provenance.available_at is not None
+                  and item.provenance.available_at.date() <= scan_date
+                  and not any(reason.code in {ReasonCode.INVALID, ReasonCode.OTHER}
+                              for reason in item.observation.reasons)]
+    if not candidates:
+        return candle, policy
+    # Stable and auditable priority: confirmed BOS, protected-level break,
+    # then current structure state; directional ties resolve by pattern name.
+    priority = {"bos_up": 0, "bos_down": 0, "protected_low_break": 1,
+                "protected_high_break": 1, "pullback_depth": 2,
+                "support_resistance_zone": 3, "trend_structure": 4}
+    selected = sorted(candidates, key=lambda item: (
+        priority[item.observation.pattern], item.observation.pattern,
+        item.provenance.available_at, item.observation.id,
+    ))[0]
+    if candle is not None:
+        return candle, policy
+
+    from models.trade import PatternResult
+    observation = selected.observation
+    entry = float(df.iloc[-1]["close"])
+    if observation.pattern == "trend_structure":
+        # Structure-only candidate uses the latest confirmed opposing pivot
+        # as its invalidation reference, falling back closed if unavailable.
+        pivots = [o for o in structure if o.observation.pattern in {"swing_high", "swing_low"}]
+        opposing = "swing_low" if observation.direction == Direction.LONG else "swing_high"
+        levels = [o.observation.entry_reference for o in pivots if o.observation.pattern == opposing]
+        if not levels:
+            return None, policy
+        stop = levels[-1]
+    elif observation.pattern == "support_resistance_zone":
+        bound = "zone_lower" if observation.direction == Direction.LONG else "zone_upper"
+        stop = next(float(feature.value) for feature in selected.features if feature.name == bound)
+    elif observation.pattern == "pullback_depth":
+        stop = next(float(feature.value) for feature in selected.features if feature.name == "impulse_start")
+    else:
+        stop = observation.entry_reference
+    if not math.isfinite(entry) or not math.isfinite(stop) or entry <= 0 or stop <= 0:
+        return None, policy
+    if observation.direction == Direction.LONG and stop >= entry:
+        return None, policy
+    if observation.direction == Direction.SHORT and stop <= entry:
+        return None, policy
+    return PatternResult(pattern=observation.pattern, direction=observation.direction,
+                         strength=observation.strength, candle_index=len(df) - 1,
+                         entry_reference=entry, stop_reference=stop, validation={}), policy
 
 
 def _gate_type(cfg: dict, gate_name: str) -> GateType:
@@ -144,7 +224,7 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
         )
         return _reject(symbol, scan_date, gate_results, None, "no bars on scan date")
 
-    pattern = detect_best_pattern(df, cfg)
+    pattern, policy = _qualification_pattern(df, cfg, scan_date)
     gate_results.append(
         GateResult(
             gate="pattern_detected",
@@ -161,7 +241,7 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
         feature = Feature(name="pattern_detected", value=False)
         evidence = Evidence(
             feature_id=feature.id,
-            source="baseline_candle_detector",
+            source=policy,
             detail="no recognizable baseline pattern at the completed as-of bar",
             status=EvidenceStatus.CONFIRMED,
         )
@@ -183,8 +263,8 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
             features=(feature,),
             evidence=(evidence,),
             provenance=Provenance(
-                source="baseline_candle_detector",
-                detector_version="legacy-v1",
+                source=policy,
+                detector_version=policy,
                 config_version=str(cfg.get("version", "1.0.0")),
                 observed_at=timestamp,
                 available_at=timestamp,
@@ -204,12 +284,12 @@ def qualify_trade(symbol: str, df: pd.DataFrame, cfg: dict, scan_date: date) -> 
     source_keys = tuple(str(value) for value in df.index[-min(bar_count, len(df)):])
     baseline_schema = from_pattern_result(
         pattern,
-        source="baseline_candle_detector",
+        source=policy,
         strategy_version=str(cfg.get("version", "1.0.0")),
         data_timestamp=scan_timestamp,
         observed_at=scan_timestamp,
         available_at=scan_timestamp,
-        detector_version="legacy-v1",
+        detector_version=policy,
         config_version=str(cfg.get("version", "1.0.0")),
         source_bar_keys=source_keys,
         source_bar_range=(max(0, len(df) - len(source_keys)), len(df) - 1),

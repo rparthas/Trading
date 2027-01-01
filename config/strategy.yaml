@@ -4,6 +4,9 @@
 
 version: "1.0.0"
 
+# Qualification policy: baseline-v1 preserves legacy behavior; detector-features-v1 is experimental.
+strategy_policy: baseline-v1
+
 data:
   provider: yfinance
   symbol_suffix: .NS

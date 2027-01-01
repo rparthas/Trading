@@ -253,8 +253,10 @@ def detect_structure_observations(bars: pd.DataFrame, *, as_of: date | str) -> t
         )
     )
 
+    # Compute confirmed pivots once, then replay their availability by index.
+    # Re-scanning every prefix was quadratic and made a universe scan impractical.
     for end in range(5, len(frame) + 1):
-        partial_pivots = confirmed_pivots(frame.iloc[:end], as_of=frame.index[end - 1])
+        partial_pivots = tuple(p for p in pivots if p.index + 2 < end)
         state = classify_structure(partial_pivots)[0]
         previous = float(frame.iloc[end - 2]["close"]) if end >= 2 else float(frame.iloc[end - 1]["close"])
         close = float(frame.iloc[end - 1]["close"])

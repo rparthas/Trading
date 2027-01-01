@@ -251,7 +251,7 @@ def detect_lifecycle_observations(
     if high_pivot is not None and low_pivot is not None and high_pivot.price > low_pivot.price:
         upper, lower = high_pivot.price, low_pivot.price
         for breakout_index in range(4, latest):
-            known_pivots = confirmed_pivots(frame.iloc[:breakout_index + 1], as_of=frame.index[breakout_index])
+            known_pivots = tuple(p for p in pivots if p.index + 2 <= breakout_index)
             known_high, known_low = _latest_levels(known_pivots)
             if known_high is None or known_low is None or known_high.price <= known_low.price:
                 continue
