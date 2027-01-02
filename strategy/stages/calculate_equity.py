@@ -2,8 +2,22 @@
 
 Computes current portfolio equity using the shared live mark-to-market
 valuation and persists one ``daily_equity`` point per portfolio/session.
+
+The persisted ``daily_equity.equity_date`` is the requested session date. Live
+price marks may resolve to the latest cached close at or before that date, so a
+mark can be older than the session date. Portfolios with incomplete/stale or
+invalid marks, or with a position-query error, never persist ``daily_equity``.
+Incomplete portfolios have ``total_equity`` (and any unavailable position-
+derived fields) set to ``None`` rather than stale snapshot equity; a
+position-query error is reported with ``valuation_status:
+position_query_error`` and null position-derived metrics instead of zero
+positions. Overall ``total_equity`` is ``None`` whenever any portfolio is
+incomplete, and all overall aggregate fields are ``None`` with
+``valuation_status: position_query_error`` when any portfolio has a
+position-query error.
 """
 
+import sqlite3
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
@@ -31,10 +45,16 @@ def calculate_portfolio_equity(
 ) -> dict[str, Any]:
     """Calculate portfolio equity as of *session_date* and persist it.
 
+    Persisted ``daily_equity.equity_date`` is *session_date*. Price marks are
+    resolved from the latest cached close at or before *session_date* and may
+    therefore be from an earlier day. Incomplete or position-query-error
+    portfolios are skipped (no daily_equity write); see the module docstring
+    for their explicit status fields and overall aggregate null behavior.
+
     Parameters
     ----------
     session_date:
-        The trading session date.
+        The trading session date recorded as ``equity_date``.
     cfg:
         Optional configuration dict.
     loader:
@@ -46,6 +66,8 @@ def calculate_portfolio_equity(
         ``{
             "portfolios": {id: {"cash": float, "total_equity": float, ...}},
             "overall": {...},
+            "daily_equity": [...],
+            "skipped_daily_equity": [...],
         }``
     """
     cfg = cfg or load_strategy()
@@ -67,7 +89,36 @@ def calculate_portfolio_equity(
         pid = p["id"]
         portfolio = dict(p)
         name = portfolio.get("name") or ""
-        positions = [dict(row) for row in pos_repo.list(portfolio_id=pid)]
+        try:
+            positions = [dict(row) for row in pos_repo.list(portfolio_id=pid)]
+        except (sqlite3.Error, FileNotFoundError, RuntimeError) as exc:
+            reason = f"positions query failed for portfolio {pid}: {exc}"
+            result[pid] = {
+                "name": name,
+                "cash": None,
+                "long_market_value": None,
+                "short_market_value": None,
+                "total_equity": None,
+                "realized_pnl": None,
+                "unrealized_pnl": None,
+                "transaction_costs": None,
+                "gross_exposure": None,
+                "net_exposure": None,
+                "valuation_complete": False,
+                "valuation_status": "position_query_error",
+                "valuation_error": reason,
+                "missing_prices": [reason],
+                "equity_persisted": False,
+            }
+            skipped.append({
+                "portfolio_id": pid,
+                "equity_date": session_date.isoformat(),
+                "status": "skipped_position_query_error",
+                "reason": reason + "; daily_equity not persisted",
+                "missing_prices": [reason],
+            })
+            continue
+
         mtm = calculate_live_mark_to_market(
             portfolio,
             positions,
@@ -106,6 +157,7 @@ def calculate_portfolio_equity(
             "net_exposure": net,
             "valuation_complete": complete,
             "valuation_status": "complete" if complete else "incomplete",
+            "valuation_error": "; ".join(missing_prices) if missing_prices else None,
             "missing_prices": missing_prices,
             "equity_persisted": complete,
         }
@@ -128,28 +180,46 @@ def calculate_portfolio_equity(
                 "missing_prices": missing_prices,
             })
 
-    total_cash = sum(v["cash"] for v in result.values())
-    total_long = sum(v["long_market_value"] for v in result.values())
-    total_short = sum(v["short_market_value"] for v in result.values())
-    total_gross = sum(v["gross_exposure"] for v in result.values())
-    total_realized = sum(v["realized_pnl"] for v in result.values())
-    total_unrealized = sum(v["unrealized_pnl"] for v in result.values())
-    total_txn_cost = sum(v["transaction_costs"] for v in result.values())
-    all_complete = all(v["valuation_complete"] for v in result.values())
-    total_equity = sum(v["total_equity"] for v in result.values() if v["total_equity"] is not None)
+    position_errors = [
+        v for v in result.values() if v.get("valuation_status") == "position_query_error"
+    ]
+    if position_errors:
+        overall = {
+            "total_cash": None,
+            "long_market_value": None,
+            "short_market_value": None,
+            "total_equity": None,
+            "realized_pnl": None,
+            "unrealized_pnl": None,
+            "transaction_costs": None,
+            "gross_exposure": None,
+            "net_exposure": None,
+            "valuation_complete": False,
+            "valuation_status": "position_query_error",
+        }
+    else:
+        total_cash = sum(v["cash"] for v in result.values())
+        total_long = sum(v["long_market_value"] for v in result.values())
+        total_short = sum(v["short_market_value"] for v in result.values())
+        total_gross = sum(v["gross_exposure"] for v in result.values())
+        total_realized = sum(v["realized_pnl"] for v in result.values())
+        total_unrealized = sum(v["unrealized_pnl"] for v in result.values())
+        total_txn_cost = sum(v["transaction_costs"] for v in result.values())
+        all_complete = all(v["valuation_complete"] for v in result.values())
+        total_equity = sum(v["total_equity"] for v in result.values() if v["total_equity"] is not None)
 
-    overall = {
-        "total_cash": _money(total_cash),
-        "long_market_value": _money(total_long),
-        "short_market_value": _money(total_short),
-        "total_equity": _money(total_equity) if all_complete else None,
-        "realized_pnl": _money(total_realized),
-        "unrealized_pnl": _money(total_unrealized),
-        "transaction_costs": _money(total_txn_cost),
-        "gross_exposure": _money(total_gross),
-        "net_exposure": _money(total_long - total_short),
-        "valuation_complete": all_complete,
-    }
+        overall = {
+            "total_cash": _money(total_cash),
+            "long_market_value": _money(total_long),
+            "short_market_value": _money(total_short),
+            "total_equity": _money(total_equity) if all_complete else None,
+            "realized_pnl": _money(total_realized),
+            "unrealized_pnl": _money(total_unrealized),
+            "transaction_costs": _money(total_txn_cost),
+            "gross_exposure": _money(total_gross),
+            "net_exposure": _money(total_long - total_short),
+            "valuation_complete": all_complete,
+        }
 
     return {
         "portfolios": result,

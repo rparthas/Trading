@@ -21,7 +21,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, DefaultDict, Optional
 
-from data.db import get_db, PortfolioRepository, PortfolioSnapshotRepository
+from data.db import get_db, get_readonly_db, PortfolioRepository, PortfolioSnapshotRepository
 
 
 CURRENCY_DECIMAL_PLACES = 2
@@ -45,7 +45,15 @@ class PortfolioAccount:
         self.currency = currency
         self._initial_capital_override = initial_capital
         self._read_only = read_only
-        self.db = db if db is not None else get_db()
+        if db is not None:
+            self.db = db
+        elif read_only:
+            # Read-only accounts must never fall back to a writable handle
+            # that could create the database, initialize schema, seed a
+            # portfolio, or persist snapshots.
+            self.db = get_readonly_db()
+        else:
+            self.db = get_db()
         if not read_only:
             self.db.init_schema()
         

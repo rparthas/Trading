@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sqlite3
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -181,10 +182,14 @@ def cmd_paper_refresh(args: argparse.Namespace) -> int:
 
 
 def _get_db():
-    """Get the global database instance (or injected one in tests)."""
-    from data.db import get_db
+    """Get a read-only database handle (or injected one in tests).
 
-    return get_db()
+    Paper read commands must not create or migrate the SQLite database. The
+    write-capable ``get_db()`` path remains for commands that mutate state.
+    """
+    from data.db import get_readonly_db
+
+    return get_readonly_db()
 
 
 def _to_dict(row: object) -> dict:
@@ -192,6 +197,23 @@ def _to_dict(row: object) -> dict:
     if isinstance(row, dict):
         return dict(row)
     return {key: row[key] for key in row.keys()}  # type: ignore[attr-defined]
+
+
+def _emit_paper_read_error(
+    portfolio_id: str,
+    output_format: str,
+    status: str,
+    message: str,
+) -> int:
+    """Emit a clean paper read error, using structured output for JSON formats."""
+    print(f"ERROR: {message}", file=sys.stderr)
+    if output_format == "json":
+        _print_json({
+            "portfolio_id": portfolio_id,
+            "valuation_status": status,
+            "valuation_error": message,
+        })
+    return 1
 
 
 def _load_positions_from_db(
@@ -246,7 +268,32 @@ def _load_portfolio_summary(portfolio_id: str) -> dict:
     if portfolio is None:
         return {}
 
-    positions = PositionRepository(db).list(portfolio_id=portfolio_id)
+    try:
+        positions = PositionRepository(db).list(portfolio_id=portfolio_id)
+    except (sqlite3.Error, FileNotFoundError, RuntimeError) as exc:
+        reason = f"positions query failed for portfolio {portfolio_id}: {exc}"
+        portfolio_dict = _to_dict(portfolio)
+        return {
+            "portfolio_id": portfolio_id,
+            "portfolio": portfolio_dict,
+            "positions": None,
+            "positions_error": reason,
+            "error": reason,
+            "valuation_status": "position_query_error",
+            "mark_to_market": {
+                "complete": False,
+                "status": "incomplete",
+                "valuation_status": "position_query_error",
+                "valuation_error": reason,
+                "current_capital": None,
+                "initial_capital": float(portfolio_dict.get("initial_capital") or 0),
+                "realized_pnl": None,
+                "unrealized_pnl": None,
+                "as_of": None,
+                "marks": [],
+                "missing_prices": [reason],
+            },
+        }
     orders = OrderRepository(db).list(portfolio_id=portfolio_id)
     transactions = TransactionRepository(db).list(portfolio_id=portfolio_id)
     snapshots = PortfolioSnapshotRepository(db).list(portfolio_id=portfolio_id)
@@ -277,20 +324,34 @@ def cmd_paper_positions_db(args: argparse.Namespace) -> int:
     from data.db import PortfolioRepository
 
     portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
-    db = _get_db()
-    portfolio = PortfolioRepository(db).get(portfolio_id)
-    if portfolio is None:
-        print(f"ERROR: portfolio {portfolio_id} not found", file=sys.stderr)
-        return 1
+    output_format = getattr(args, "format", "text")
+    try:
+        db = _get_db()
+        portfolio = PortfolioRepository(db).get(portfolio_id)
+        if portfolio is None:
+            return _emit_paper_read_error(
+                portfolio_id,
+                output_format,
+                "missing_portfolio",
+                f"portfolio {portfolio_id} not found",
+            )
 
-    positions = _load_positions_from_db(
-        portfolio_id=portfolio_id,
-        direction=getattr(args, "direction", None),
-        status=getattr(args, "status", None),
-        symbol=getattr(args, "symbol", None),
-    )
+        positions = _load_positions_from_db(
+            portfolio_id=portfolio_id,
+            direction=getattr(args, "direction", None),
+            status=getattr(args, "status", None),
+            symbol=getattr(args, "symbol", None),
+        )
+    except FileNotFoundError as exc:
+        return _emit_paper_read_error(
+            portfolio_id, output_format, "missing_database", f"database not found: {exc}"
+        )
+    except sqlite3.Error as exc:
+        return _emit_paper_read_error(
+            portfolio_id, output_format, "database_error", f"failed to read positions: {exc}"
+        )
 
-    if getattr(args, "format", "text") == "json":
+    if output_format == "json":
         _print_json({"portfolio": portfolio_id, "positions": positions})
         return 0
 
@@ -312,9 +373,21 @@ def cmd_paper_positions_db(args: argparse.Namespace) -> int:
 def cmd_paper_orders(args: argparse.Namespace) -> int:
     """List paper orders from the trading database."""
     portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
-    orders = _load_orders_from_db(portfolio_id=portfolio_id, status=getattr(args, "status", None))
+    output_format = getattr(args, "format", "text")
+    try:
+        orders = _load_orders_from_db(
+            portfolio_id=portfolio_id, status=getattr(args, "status", None)
+        )
+    except FileNotFoundError as exc:
+        return _emit_paper_read_error(
+            portfolio_id, output_format, "missing_database", f"database not found: {exc}"
+        )
+    except sqlite3.Error as exc:
+        return _emit_paper_read_error(
+            portfolio_id, output_format, "database_error", f"failed to read orders: {exc}"
+        )
 
-    if getattr(args, "format", "text") == "json":
+    if output_format == "json":
         _print_json({"portfolio": portfolio_id, "orders": orders})
         return 0
 
@@ -334,12 +407,22 @@ def cmd_paper_orders(args: argparse.Namespace) -> int:
 def cmd_paper_trades(args: argparse.Namespace) -> int:
     """List paper trade transactions from the trading database."""
     portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
-    transactions = _load_transactions_from_db(
-        portfolio_id=portfolio_id,
-        symbol=getattr(args, "symbol", None),
-    )
+    output_format = getattr(args, "format", "text")
+    try:
+        transactions = _load_transactions_from_db(
+            portfolio_id=portfolio_id,
+            symbol=getattr(args, "symbol", None),
+        )
+    except FileNotFoundError as exc:
+        return _emit_paper_read_error(
+            portfolio_id, output_format, "missing_database", f"database not found: {exc}"
+        )
+    except sqlite3.Error as exc:
+        return _emit_paper_read_error(
+            portfolio_id, output_format, "database_error", f"failed to read trades: {exc}"
+        )
 
-    if getattr(args, "format", "text") == "json":
+    if output_format == "json":
         _print_json({"portfolio": portfolio_id, "trades": transactions})
         return 0
 
@@ -359,9 +442,38 @@ def cmd_paper_trades(args: argparse.Namespace) -> int:
 def cmd_paper_portfolio(args: argparse.Namespace) -> int:
     """Show paper portfolio summary from the trading database."""
     portfolio_id = getattr(args, "portfolio", None) or "primary-paper"
-    summary = _load_portfolio_summary(portfolio_id)
+    output_format = getattr(args, "format", "text")
 
-    if getattr(args, "format", "text") == "json":
+    def _emit_error(status: str, message: str) -> int:
+        print(f"ERROR: {message}", file=sys.stderr)
+        if output_format == "json":
+            _print_json({
+                "portfolio_id": portfolio_id,
+                "valuation_status": status,
+                "valuation_error": message,
+            })
+        return 1
+
+    try:
+        summary = _load_portfolio_summary(portfolio_id)
+    except FileNotFoundError as exc:
+        return _emit_error("missing_database", f"database not found: {exc}")
+    except (sqlite3.Error, RuntimeError) as exc:
+        return _emit_error("database_error", f"failed to read portfolio data: {exc}")
+
+    if not summary:
+        return _emit_error(
+            "missing_portfolio",
+            f"portfolio {portfolio_id} not found",
+        )
+
+    if summary.get("error"):
+        return _emit_error(
+            summary.get("valuation_status", "position_query_error"),
+            str(summary["error"]),
+        )
+
+    if output_format == "json":
         if getattr(args, "detail", False):
             order_status = {
                 order.get("id"): order.get("status", "-")
@@ -377,10 +489,6 @@ def cmd_paper_portfolio(args: argparse.Namespace) -> int:
         _print_json(summary)
         return 0
 
-    if not summary:
-        print(f"ERROR: portfolio {portfolio_id} not found", file=sys.stderr)
-        return 1
-
     portfolio = summary.get("portfolio") or {}
     mtm = summary.get("mark_to_market") or {}
     currency = portfolio.get("currency", "")
@@ -391,18 +499,27 @@ def cmd_paper_portfolio(args: argparse.Namespace) -> int:
     print(f"  Initial capital: {portfolio.get('initial_capital', '-')}")
     current_capital = mtm.get("current_capital")
     current_display = f"{currency_prefix}{current_capital:,.2f}" if current_capital is not None else "Unavailable"
-    unrealized = float(mtm.get("unrealized_pnl", 0) or 0)
-    unrealized_display = (
-        f"-{currency_prefix}{abs(unrealized):,.2f}"
-        if unrealized < 0
-        else f"{currency_prefix}{unrealized:,.2f}"
-    )
+    unrealized_raw = mtm.get("unrealized_pnl")
+    if unrealized_raw is None:
+        unrealized_display = "Unavailable"
+    else:
+        unrealized = float(unrealized_raw)
+        unrealized_display = (
+            f"-{currency_prefix}{abs(unrealized):,.2f}"
+            if unrealized < 0
+            else f"{currency_prefix}{unrealized:,.2f}"
+        )
     print(f"  Current capital: {current_display}")
     print(f"  Unrealized P&L:  {unrealized_display}")
     if mtm.get("as_of"):
         print(f"  Marks as of:     {mtm['as_of']}")
-    if mtm.get("missing_prices"):
-        print(f"  Missing marks:   {'; '.join(mtm['missing_prices'])}")
+    if not mtm.get("complete", False):
+        reason = mtm.get("valuation_error") or "; ".join(mtm.get("missing_prices") or [])
+        print(f"  Valuation:       incomplete{(' — ' + reason) if reason else ''}")
+        if mtm.get("missing_prices"):
+            print(f"  Missing marks:   {'; '.join(str(p) for p in mtm['missing_prices'])}")
+    elif mtm.get("missing_prices"):
+        print(f"  Missing marks:   {'; '.join(str(p) for p in mtm['missing_prices'])}")
     print(f"  Currency:        {portfolio.get('currency', '-')}")
     print(f"  Positions:       {len(summary.get('positions') or [])}")
     print(f"  Orders:          {len(summary.get('orders') or [])}")
@@ -586,7 +703,9 @@ def cmd_portfolio_performance(args: argparse.Namespace) -> int:
     Metrics include initial capital, cash, long/short market value,
     total equity, realized/unrealized P&L, returns (daily, cumulative,
     CAGR, max drawdown), exposures, and transaction/borrowing costs.
-    Results can be exported as JSON or CSV and reconciled with the ledger.
+    Reporting reads SQLite in read-only mode and distinguishes a missing
+    database from a missing portfolio. Error valuations (for example failed
+    position queries) emit only a clean error/status response and exit 1.
     """
     from data.performance import PortfolioPerformanceCalculator
 
@@ -600,61 +719,89 @@ def cmd_portfolio_performance(args: argparse.Namespace) -> int:
     elif getattr(args, "csv", False):
         output_format = "csv"
 
+    def _emit_lookup_error(status: str, message: str) -> int:
+        print(f"ERROR: {message}", file=sys.stderr)
+        if output_format == "json":
+            _print_json_dict({
+                "portfolio_id": portfolio,
+                "valuation_status": status,
+                "valuation_error": message,
+            })
+        elif output_format == "csv":
+            print("metric,value")
+            print(f"portfolio_id,{portfolio}")
+            print(f"valuation_status,{status}")
+            print(f"valuation_error,{message.replace(',', ';').replace(chr(10), ' ')}")
+        return 1
+
     try:
         calc = PortfolioPerformanceCalculator(portfolio)
-        if not calc.portfolio_exists():
-            print(f"ERROR: portfolio {portfolio} not found", file=sys.stderr)
-            return 1
+        lookup_status = calc.portfolio_status()
     except Exception as exc:  # noqa: BLE001
-        print(f"ERROR: failed to build performance report: {exc}", file=sys.stderr)
-        return 1
+        return _emit_lookup_error("database_error", f"failed to build performance report: {exc}")
+
+    if lookup_status == "missing_database":
+        path = getattr(calc.db, "path", "<unknown>")
+        return _emit_lookup_error("missing_database", f"database not found: {path}")
+    if lookup_status == "database_error":
+        return _emit_lookup_error("database_error", "failed to query portfolios table")
+    if lookup_status == "missing_portfolio":
+        return _emit_lookup_error("missing_portfolio", f"portfolio {portfolio} not found")
+
+    error_statuses = {"position_query_error", "database_error"}
+
+    try:
+        core = calc.current_metrics()
+    except Exception as exc:  # noqa: BLE001
+        return _emit_lookup_error("database_error", f"failed to build performance report: {exc}")
+
+    # Error valuations emit only a clean error/status response, never partial metrics.
+    if core.get("valuation_status") in error_statuses:
+        status = str(core.get("valuation_status"))
+        return _emit_lookup_error(
+            status, str(core.get("valuation_error") or status)
+        )
 
     try:
         if output_format == "json":
-            _print_json_dict(calc.to_json(include_historical=include_historical))
+            report = calc.to_json(include_historical=include_historical)
+            _print_json_dict(report)
             return 0
         if output_format == "csv":
-            print(calc.to_csv(include_historical=include_historical))
+            report_csv = calc.to_csv(include_historical=include_historical)
+            print(report_csv)
             return 0
-
-        # Text report
-        core = calc.current_metrics()
-        recon = calc.reconcile()
     except Exception as exc:  # noqa: BLE001
-        print(f"ERROR: failed to build performance report: {exc}", file=sys.stderr)
-        return 1
+        return _emit_lookup_error("database_error", f"failed to build performance report: {exc}")
 
+    # Text report
     def _fmt(value: object) -> str:
         if value is None:
             return "Unavailable"
         return f"{value:.2f}" if hasattr(value, "__format__") else str(value)
 
-    ledger_matches_live = bool(core.get("ledger_equity_matches_live", False))
     valuation_complete = bool(core.get("valuation_complete", True))
     print(f"Portfolio performance report — {portfolio}")
     print(f"  Snapshot date:       {core['snapshot_date']}")
-    print(f"  Initial capital:     {core['initial_capital']:.2f}")
-    print(f"  Cash:                {core['cash']:.2f}  (stored snapshot)")
-    print(f"  Long market value:   {core['long_mv']:.2f}  (stored snapshot)")
-    print(f"  Short liability:     {core['short_liability']:.2f}  (stored snapshot)")
+    print(f"  Initial capital:     {_fmt(core['initial_capital'])}")
+    print(f"  Cash:                {_fmt(core['cash'])}  (stored snapshot)")
+    print(f"  Long market value:   {_fmt(core['long_mv'])}  (stored snapshot)")
+    print(f"  Short liability:     {_fmt(core['short_liability'])}  (stored snapshot)")
     print(f"  Total equity:        {_fmt(core['total_equity'])}  (live mark-to-market)")
-    print(f"  Realized P&L:        {core['realized_pnl']:.2f}  (live)")
-    print(f"  Unrealized P&L:      {core['unrealized_pnl']:.2f}  (live)")
-    print(f"  Transaction costs:   {core['transaction_costs']:.2f}  (stored snapshot)")
-    print(f"  Borrowing costs:     {core['borrowing_costs']:.2f}  (stored snapshot)")
-    print(f"  Gross exposure:      {core['gross_exposure']:.2f}  (stored snapshot)")
-    print(f"  Net exposure:        {core['net_exposure']:.2f}  (stored snapshot)")
-    if valuation_complete and ledger_matches_live:
-        print(f"  Ledger reconciled:   {recon['reconciled']}")
-    else:
-        print("  Ledger reconciled:   not applicable — stored snapshot ledger does not match live valuation")
+    print(f"  Realized P&L:        {_fmt(core['realized_pnl'])}  (live)")
+    print(f"  Unrealized P&L:      {_fmt(core['unrealized_pnl'])}  (live)")
+    print(f"  Transaction costs:   {_fmt(core['transaction_costs'])}  (stored snapshot)")
+    print(f"  Borrowing costs:     {_fmt(core['borrowing_costs'])}  (stored snapshot)")
+    print(f"  Gross exposure:      {_fmt(core['gross_exposure'])}  (stored snapshot)")
+    print(f"  Net exposure:        {_fmt(core['net_exposure'])}  (stored snapshot)")
     if core.get("ledger_snapshot_date"):
         print(f"  Ledger snapshot:     {core['ledger_snapshot_date']} (stored ledger equity {_fmt(core.get('ledger_total_equity'))})")
     if core.get("valuation_as_of"):
         print(f"  Marks as of:         {core['valuation_as_of']}")
     if not valuation_complete:
-        missing = "; ".join(core.get("missing_prices") or [])
-        print(f"  Valuation:           incomplete{(' — missing marks: ' + missing) if missing else ''}")
+        detail = core.get("valuation_error") or "; ".join(core.get("missing_prices") or [])
+        status_label = core.get("valuation_status") or "incomplete"
+        print(f"  Valuation:           {status_label}{(' — ' + detail) if detail else ''}")
     if include_historical:
         curve = calc._get_historical_equity_curve()
         if not curve:

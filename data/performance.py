@@ -135,51 +135,117 @@ class PortfolioPerformanceCalculator:
         except (FileNotFoundError, sqlite3.OperationalError):
             return None
 
+    def database_exists(self) -> bool:
+        """Return whether the configured SQLite database file exists.
+
+        This is a pure path check: a missing database is never created by
+        reporting code.
+        """
+        path = getattr(self.db, "path", None)
+        if path is None:
+            return True
+        try:
+            return path.exists()
+        except OSError:
+            return False
+
+    def portfolio_status(self) -> str:
+        """Classify the portfolio lookup as ok, missing_database, missing_portfolio, or database_error."""
+        if not self.database_exists():
+            return "missing_database"
+        try:
+            row = self.portfolio_repo.get(self.portfolio_id)
+        except FileNotFoundError:
+            return "missing_database"
+        except sqlite3.Error:
+            return "database_error"
+        return "ok" if row is not None else "missing_portfolio"
+
     def portfolio_exists(self) -> bool:
-        return self._portfolio_row() is not None
+        return self.portfolio_status() == "ok"
+
+    def _status_payload(
+        self,
+        status: str,
+        *,
+        error: str | None = None,
+        position_derived_null: bool = False,
+    ) -> dict[str, Any]:
+        zero = Decimal("0.00")
+        pnl_value = None if position_derived_null else zero
+        return {
+            "portfolio_id": self.portfolio_id,
+            "initial_capital": zero,
+            "cash": zero,
+            "long_mv": zero,
+            "short_liability": zero,
+            "total_equity": None,
+            "realized_pnl": pnl_value,
+            "unrealized_pnl": pnl_value,
+            "transaction_costs": zero,
+            "borrowing_costs": zero,
+            "gross_exposure": zero,
+            "net_exposure": zero,
+            "snapshot_date": date.today(),
+            "valuation_complete": False,
+            "valuation_status": status,
+            "valuation_error": error,
+            "valuation_as_of": None,
+            "missing_prices": [error] if error and position_derived_null else [],
+            "ledger_snapshot_date": None,
+            "ledger_total_equity": None,
+        }
 
     def current_metrics(self) -> dict[str, Any]:
         """Build the current performance view from shared live valuation.
 
         Position P&L and total equity come from ``calculate_live_mark_to_market``
-        so they agree with ``trading paper portfolio``. Ledger-only fields such
-        as cash and costs remain snapshot-derived and are read without writes.
+        so they agree with ``trading paper portfolio``. Snapshot-only fields
+        such as cash and costs remain stored-snapshot values read without
+        writes and are not reconciled against the live P&L basis.
         """
-        portfolio_row = self._portfolio_row()
-        if portfolio_row is None:
-            return {
-                "portfolio_id": self.portfolio_id,
-                "initial_capital": Decimal("0.00"),
-                "cash": Decimal("0.00"),
-                "long_mv": Decimal("0.00"),
-                "short_liability": Decimal("0.00"),
-                "total_equity": None,
-                "realized_pnl": Decimal("0.00"),
-                "unrealized_pnl": Decimal("0.00"),
-                "transaction_costs": Decimal("0.00"),
-                "borrowing_costs": Decimal("0.00"),
-                "gross_exposure": Decimal("0.00"),
-                "net_exposure": Decimal("0.00"),
-                "snapshot_date": date.today(),
-                "valuation_complete": False,
-                "valuation_status": "missing_portfolio",
-                "valuation_as_of": None,
-                "missing_prices": [],
-                "ledger_snapshot_date": None,
-                "ledger_total_equity": Decimal("0.00"),
-                "ledger_equity_matches_live": False,
-            }
+        db_status = self.portfolio_status()
+        if db_status == "missing_database":
+            path = getattr(self.db, "path", "<unknown>")
+            return self._status_payload(
+                "missing_database",
+                error=f"database not found: {path}",
+            )
+        if db_status == "database_error":
+            return self._status_payload(
+                "database_error",
+                error="failed to query portfolios table",
+            )
+        if db_status == "missing_portfolio":
+            return self._status_payload(
+                "missing_portfolio",
+                error=f"portfolio {self.portfolio_id} not found",
+            )
 
+        portfolio_row = self.portfolio_repo.get(self.portfolio_id)
         portfolio = dict(portfolio_row)
         try:
             positions = [dict(row) for row in self.position_repo.list(portfolio_id=self.portfolio_id)]
-        except (FileNotFoundError, sqlite3.OperationalError):
-            positions = []
+        except (FileNotFoundError, sqlite3.Error, RuntimeError) as exc:
+            reason = f"positions query failed for portfolio {self.portfolio_id}: {exc}"
+            return self._status_payload(
+                "position_query_error",
+                error=reason,
+                position_derived_null=True,
+            )
 
         mtm = calculate_live_mark_to_market(portfolio, positions)
-        account = PortfolioAccount(self.portfolio_id, read_only=True, db=self.db)
-        account.calculate_total_equity(persist=False)
-        summary = account.get_summary()
+        try:
+            account = PortfolioAccount(self.portfolio_id, read_only=True, db=self.db)
+            account.calculate_total_equity(persist=False)
+            summary = account.get_summary()
+        except (FileNotFoundError, sqlite3.Error, RuntimeError) as exc:
+            reason = f"portfolio snapshot query failed for {self.portfolio_id}: {exc}"
+            return self._status_payload(
+                "database_error",
+                error=reason,
+                position_derived_null=True,
+            )
 
         def dec(value: Any) -> Decimal:
             return _to_decimal(value)
@@ -189,9 +255,14 @@ class PortfolioPerformanceCalculator:
         snapshot_date = mtm.get("as_of") or summary.get("snapshot_date", date.today())
         ledger_snapshot_date = summary.get("snapshot_date", date.today())
         ledger_total_equity = dec(summary.get("total_equity", Decimal("0.00")))
-        ledger_equity_matches_live = bool(
-            complete and total_equity is not None and ledger_total_equity == total_equity
-        )
+        missing_prices = list(mtm.get("missing_prices") or [])
+        valuation_error = None
+        if not complete:
+            valuation_status = "incomplete"
+            if missing_prices:
+                valuation_error = "; ".join(missing_prices)
+        else:
+            valuation_status = "complete"
         return {
             "portfolio_id": self.portfolio_id,
             "initial_capital": dec(mtm.get("initial_capital")),
@@ -207,16 +278,16 @@ class PortfolioPerformanceCalculator:
             "net_exposure": summary.get("net_exposure", Decimal("0.00")),
             "snapshot_date": snapshot_date,
             "valuation_complete": complete,
-            "valuation_status": "complete" if complete else "incomplete",
+            "valuation_status": valuation_status,
+            "valuation_error": valuation_error,
             "valuation_as_of": mtm.get("as_of"),
-            "missing_prices": mtm.get("missing_prices", []),
+            "missing_prices": missing_prices,
             "ledger_snapshot_date": (
                 ledger_snapshot_date.isoformat()
                 if isinstance(ledger_snapshot_date, date)
                 else ledger_snapshot_date
             ),
             "ledger_total_equity": ledger_total_equity,
-            "ledger_equity_matches_live": ledger_equity_matches_live,
         }
 
     # ── Historical equity curve from snapshots ──────────────────────────────
@@ -366,10 +437,12 @@ class PortfolioPerformanceCalculator:
     # ── Reconciliation with ledger ──────────────────────────────────────────
 
     def reconcile(self) -> dict[str, Any]:
-        """Reconcile performance metrics with portfolio ledger.
+        """Reconcile stored snapshot ledger components (snapshot basis only).
 
-        Verifies that all calculated metrics are consistent with the
-        PortfolioAccount ledger entries.
+        Verifies that the stored ``PortfolioAccount`` snapshot's total equity
+        equals its own cash/long/short/unrealized/costs components. This is an
+        internal check on the stored snapshot ledger, not a comparison against
+        the live mark-to-market valuation, which uses a different P&L basis.
         """
         from data.portfolio import PortfolioAccount
 
@@ -440,25 +513,25 @@ class PortfolioPerformanceCalculator:
         result: dict[str, Any] = {
             "portfolio_id": core["portfolio_id"],
             "snapshot_date": core["snapshot_date"].isoformat() if isinstance(core["snapshot_date"], date) else core["snapshot_date"],
-            "initial_capital": float(core["initial_capital"]),
-            "cash": float(core["cash"]),
-            "long_market_value": float(core["long_mv"]),
-            "short_market_value": float(core["short_liability"]),
+            "initial_capital": _float_or_none(core["initial_capital"]),
+            "cash": _float_or_none(core["cash"]),
+            "long_market_value": _float_or_none(core["long_mv"]),
+            "short_market_value": _float_or_none(core["short_liability"]),
             "total_equity": _float_or_none(core["total_equity"]),
-            "realized_pnl": float(core["realized_pnl"]),
-            "unrealized_pnl": float(core["unrealized_pnl"]),
-            "transaction_costs": float(core["transaction_costs"]),
-            "borrowing_costs": float(core["borrowing_costs"]),
-            "gross_exposure": float(core["gross_exposure"]),
-            "net_exposure": float(core["net_exposure"]),
+            "realized_pnl": _float_or_none(core["realized_pnl"]),
+            "unrealized_pnl": _float_or_none(core["unrealized_pnl"]),
+            "transaction_costs": _float_or_none(core["transaction_costs"]),
+            "borrowing_costs": _float_or_none(core["borrowing_costs"]),
+            "gross_exposure": _float_or_none(core["gross_exposure"]),
+            "net_exposure": _float_or_none(core["net_exposure"]),
             "valuation_complete": core.get("valuation_complete", True),
             "valuation_status": core.get("valuation_status", "complete"),
+            "valuation_error": core.get("valuation_error"),
             "valuation_as_of": core.get("valuation_as_of"),
             "missing_prices": core.get("missing_prices", []),
             "ledger_values_source": "stored_snapshot",
             "ledger_snapshot_date": core.get("ledger_snapshot_date"),
             "ledger_total_equity": _float_or_none(core.get("ledger_total_equity")),
-            "ledger_equity_matches_live": core.get("ledger_equity_matches_live", False),
         }
 
         # Include historical metrics if requested
@@ -494,31 +567,36 @@ class PortfolioPerformanceCalculator:
     def to_csv(self, include_historical: bool = False) -> str:
         """Export performance metrics as CSV string."""
         core = self.current_metrics()
-        total_equity = "" if core["total_equity"] is None else f"{float(core['total_equity']):.2f}"
-        ledger_total = core.get("ledger_total_equity")
-        ledger_total_text = "" if ledger_total is None else f"{float(ledger_total):.2f}"
+
+        def _money(value: Any) -> str:
+            return "" if value is None else f"{float(value):.2f}"
+
+        def _text(value: Any) -> str:
+            if value is None:
+                return ""
+            return str(value).replace("\n", " ").replace(",", ";")
 
         lines = [
             "metric,value",
             f"portfolio_id,{core['portfolio_id']}",
             f"snapshot_date,{core['snapshot_date'].isoformat() if isinstance(core['snapshot_date'], date) else core['snapshot_date']}",
-            f"initial_capital,{float(core['initial_capital']):.2f}",
-            f"cash,{float(core['cash']):.2f}",
-            f"long_market_value,{float(core['long_mv']):.2f}",
-            f"short_market_value,{float(core['short_liability']):.2f}",
-            f"total_equity,{total_equity}",
-            f"realized_pnl,{float(core['realized_pnl']):.2f}",
-            f"unrealized_pnl,{float(core['unrealized_pnl']):.2f}",
-            f"transaction_costs,{float(core['transaction_costs']):.2f}",
-            f"borrowing_costs,{float(core['borrowing_costs']):.2f}",
-            f"gross_exposure,{float(core['gross_exposure']):.2f}",
-            f"net_exposure,{float(core['net_exposure']):.2f}",
+            f"initial_capital,{_money(core['initial_capital'])}",
+            f"cash,{_money(core['cash'])}",
+            f"long_market_value,{_money(core['long_mv'])}",
+            f"short_market_value,{_money(core['short_liability'])}",
+            f"total_equity,{_money(core['total_equity'])}",
+            f"realized_pnl,{_money(core['realized_pnl'])}",
+            f"unrealized_pnl,{_money(core['unrealized_pnl'])}",
+            f"transaction_costs,{_money(core['transaction_costs'])}",
+            f"borrowing_costs,{_money(core['borrowing_costs'])}",
+            f"gross_exposure,{_money(core['gross_exposure'])}",
+            f"net_exposure,{_money(core['net_exposure'])}",
             f"valuation_status,{core.get('valuation_status', 'complete')}",
             f"valuation_complete,{str(bool(core.get('valuation_complete', True))).lower()}",
+            f"valuation_error,{_text(core.get('valuation_error'))}",
             "ledger_values_source,stored_snapshot",
             f"ledger_snapshot_date,{core.get('ledger_snapshot_date') or ''}",
-            f"ledger_total_equity,{ledger_total_text}",
-            f"ledger_equity_matches_live,{str(bool(core.get('ledger_equity_matches_live', False))).lower()}",
+            f"ledger_total_equity,{_money(core.get('ledger_total_equity'))}",
         ]
 
         if include_historical:
