@@ -40,19 +40,22 @@ class PortfolioAccount:
     automatic reconciliation after every transaction.
     """
     
-    def __init__(self, portfolio_id: str = "primary-paper", initial_capital: Decimal | None = None, currency: str = "INR"):
+    def __init__(self, portfolio_id: str = "primary-paper", initial_capital: Decimal | None = None, currency: str = "INR", *, read_only: bool = False, db: Any = None):
         self.portfolio_id = portfolio_id
         self.currency = currency
         self._initial_capital_override = initial_capital
-        self.db = get_db()
-        self.db.init_schema()
+        self._read_only = read_only
+        self.db = db if db is not None else get_db()
+        if not read_only:
+            self.db.init_schema()
         
         # Initialize repositories
         self.portfolio_repo = PortfolioRepository(self.db)
         self.snapshot_repo = PortfolioSnapshotRepository(self.db)
         
-        # Ensure portfolio exists
-        self._ensure_portfolio_exists(initial_capital)
+        # Ensure portfolio exists (write-capable accounts only)
+        if not read_only:
+            self._ensure_portfolio_exists(initial_capital)
         
         # Load current state from database
         self._load_state()
@@ -140,6 +143,8 @@ class PortfolioAccount:
     
     def _save_snapshot(self) -> None:
         """Save current state as a snapshot."""
+        if getattr(self, "_read_only", False):
+            return
         self.snapshot_repo.record(
             portfolio_id=self.portfolio_id,
             snapshot_date=self._snapshot_date,
@@ -292,7 +297,7 @@ class PortfolioAccount:
         self._unrealized_pnl = pnl.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         self.calculate_total_equity()
     
-    def calculate_total_equity(self) -> Decimal:
+    def calculate_total_equity(self, *, persist: bool = True) -> Decimal:
         """Recalculate total equity from components."""
         self._total_equity = (
             self._cash 
@@ -302,7 +307,8 @@ class PortfolioAccount:
             - self._transaction_costs 
             - self._borrowing_costs
         ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        self._save_snapshot()
+        if persist:
+            self._save_snapshot()
         return self._total_equity
     
     def update_gross_exposure(self) -> Decimal:

@@ -6,13 +6,21 @@ and database snapshots. All calculations are Decimal-safe with ROUND_HALF_UP.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Sequence
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from data.db import get_db, DailyEquityRepository, PortfolioSnapshotRepository
+from data.db import (
+    DailyEquityRepository,
+    PortfolioRepository,
+    PortfolioSnapshotRepository,
+    PositionRepository,
+    get_readonly_db,
+)
 from data.portfolio import PortfolioAccount
+from data.valuation import calculate_live_mark_to_market
 
 
 # ── Constants ───────────────────────────────────────────────────────────────
@@ -87,7 +95,9 @@ class PortfolioPerformanceCalculator:
 
     def __init__(self, portfolio_id: str = "primary-paper") -> None:
         self.portfolio_id = portfolio_id
-        self.db = get_db()
+        self.db = get_readonly_db()
+        self.portfolio_repo = PortfolioRepository(self.db)
+        self.position_repo = PositionRepository(self.db)
         self.snapshot_repo = PortfolioSnapshotRepository(self.db)
         self.daily_equity_repo = DailyEquityRepository(self.db)
 
@@ -97,9 +107,9 @@ class PortfolioPerformanceCalculator:
         """Build performance dict from a PortfolioAccount instance.
 
         Returns all core metrics required by Issue 13 acceptance criteria.
+        Recalculates in memory without persisting a snapshot.
         """
-        # Ensure total_equity is calculated
-        account.calculate_total_equity()
+        account.calculate_total_equity(persist=False)
         summary = account.get_summary()
         snapshot_date = summary.get("snapshot_date", date.today())
 
@@ -119,6 +129,96 @@ class PortfolioPerformanceCalculator:
             "snapshot_date": snapshot_date,
         }
 
+    def _portfolio_row(self) -> Any | None:
+        try:
+            return self.portfolio_repo.get(self.portfolio_id)
+        except (FileNotFoundError, sqlite3.OperationalError):
+            return None
+
+    def portfolio_exists(self) -> bool:
+        return self._portfolio_row() is not None
+
+    def current_metrics(self) -> dict[str, Any]:
+        """Build the current performance view from shared live valuation.
+
+        Position P&L and total equity come from ``calculate_live_mark_to_market``
+        so they agree with ``trading paper portfolio``. Ledger-only fields such
+        as cash and costs remain snapshot-derived and are read without writes.
+        """
+        portfolio_row = self._portfolio_row()
+        if portfolio_row is None:
+            return {
+                "portfolio_id": self.portfolio_id,
+                "initial_capital": Decimal("0.00"),
+                "cash": Decimal("0.00"),
+                "long_mv": Decimal("0.00"),
+                "short_liability": Decimal("0.00"),
+                "total_equity": None,
+                "realized_pnl": Decimal("0.00"),
+                "unrealized_pnl": Decimal("0.00"),
+                "transaction_costs": Decimal("0.00"),
+                "borrowing_costs": Decimal("0.00"),
+                "gross_exposure": Decimal("0.00"),
+                "net_exposure": Decimal("0.00"),
+                "snapshot_date": date.today(),
+                "valuation_complete": False,
+                "valuation_status": "missing_portfolio",
+                "valuation_as_of": None,
+                "missing_prices": [],
+                "ledger_snapshot_date": None,
+                "ledger_total_equity": Decimal("0.00"),
+                "ledger_equity_matches_live": False,
+            }
+
+        portfolio = dict(portfolio_row)
+        try:
+            positions = [dict(row) for row in self.position_repo.list(portfolio_id=self.portfolio_id)]
+        except (FileNotFoundError, sqlite3.OperationalError):
+            positions = []
+
+        mtm = calculate_live_mark_to_market(portfolio, positions)
+        account = PortfolioAccount(self.portfolio_id, read_only=True, db=self.db)
+        account.calculate_total_equity(persist=False)
+        summary = account.get_summary()
+
+        def dec(value: Any) -> Decimal:
+            return _to_decimal(value)
+
+        complete = bool(mtm.get("complete"))
+        total_equity = dec(mtm["current_capital"]) if complete and mtm.get("current_capital") is not None else None
+        snapshot_date = mtm.get("as_of") or summary.get("snapshot_date", date.today())
+        ledger_snapshot_date = summary.get("snapshot_date", date.today())
+        ledger_total_equity = dec(summary.get("total_equity", Decimal("0.00")))
+        ledger_equity_matches_live = bool(
+            complete and total_equity is not None and ledger_total_equity == total_equity
+        )
+        return {
+            "portfolio_id": self.portfolio_id,
+            "initial_capital": dec(mtm.get("initial_capital")),
+            "cash": summary.get("cash", Decimal("0.00")),
+            "long_mv": summary.get("long_market_value", Decimal("0.00")),
+            "short_liability": summary.get("short_market_value", Decimal("0.00")),
+            "total_equity": total_equity,
+            "realized_pnl": dec(mtm.get("realized_pnl")),
+            "unrealized_pnl": dec(mtm.get("unrealized_pnl")),
+            "transaction_costs": summary.get("transaction_costs", Decimal("0.00")),
+            "borrowing_costs": summary.get("borrowing_costs", Decimal("0.00")),
+            "gross_exposure": summary.get("gross_exposure", Decimal("0.00")),
+            "net_exposure": summary.get("net_exposure", Decimal("0.00")),
+            "snapshot_date": snapshot_date,
+            "valuation_complete": complete,
+            "valuation_status": "complete" if complete else "incomplete",
+            "valuation_as_of": mtm.get("as_of"),
+            "missing_prices": mtm.get("missing_prices", []),
+            "ledger_snapshot_date": (
+                ledger_snapshot_date.isoformat()
+                if isinstance(ledger_snapshot_date, date)
+                else ledger_snapshot_date
+            ),
+            "ledger_total_equity": ledger_total_equity,
+            "ledger_equity_matches_live": ledger_equity_matches_live,
+        }
+
     # ── Historical equity curve from snapshots ──────────────────────────────
 
     def _get_historical_equity_curve(self, start_date: date | None = None, end_date: date | None = None) -> list[tuple[date, Decimal]]:
@@ -126,7 +226,10 @@ class PortfolioPerformanceCalculator:
 
         Returns list of (date, equity) tuples sorted by date.
         """
-        daily_equity = self.daily_equity_repo.list(portfolio_id=self.portfolio_id)
+        try:
+            daily_equity = self.daily_equity_repo.list(portfolio_id=self.portfolio_id)
+        except (FileNotFoundError, sqlite3.OperationalError):
+            return []
 
         # Convert to list of (date, Decimal) tuples
         # daily_equity returns sqlite3.Row objects; convert to dict first
@@ -270,7 +373,8 @@ class PortfolioPerformanceCalculator:
         """
         from data.portfolio import PortfolioAccount
 
-        account = PortfolioAccount(self.portfolio_id)
+        account = PortfolioAccount(self.portfolio_id, read_only=True, db=self.db)
+        account.calculate_total_equity(persist=False)
         account_summary = account.get_summary()
 
         # Get calculated metrics
@@ -328,7 +432,10 @@ class PortfolioPerformanceCalculator:
 
     def to_json(self, include_historical: bool = False) -> dict[str, Any]:
         """Export performance metrics as JSON-serializable dict."""
-        core = self.from_account(PortfolioAccount(self.portfolio_id))
+        core = self.current_metrics()
+
+        def _float_or_none(value: Any) -> float | None:
+            return None if value is None else float(value)
 
         result: dict[str, Any] = {
             "portfolio_id": core["portfolio_id"],
@@ -337,33 +444,59 @@ class PortfolioPerformanceCalculator:
             "cash": float(core["cash"]),
             "long_market_value": float(core["long_mv"]),
             "short_market_value": float(core["short_liability"]),
-            "total_equity": float(core["total_equity"]),
+            "total_equity": _float_or_none(core["total_equity"]),
             "realized_pnl": float(core["realized_pnl"]),
             "unrealized_pnl": float(core["unrealized_pnl"]),
             "transaction_costs": float(core["transaction_costs"]),
             "borrowing_costs": float(core["borrowing_costs"]),
             "gross_exposure": float(core["gross_exposure"]),
             "net_exposure": float(core["net_exposure"]),
+            "valuation_complete": core.get("valuation_complete", True),
+            "valuation_status": core.get("valuation_status", "complete"),
+            "valuation_as_of": core.get("valuation_as_of"),
+            "missing_prices": core.get("missing_prices", []),
+            "ledger_values_source": "stored_snapshot",
+            "ledger_snapshot_date": core.get("ledger_snapshot_date"),
+            "ledger_total_equity": _float_or_none(core.get("ledger_total_equity")),
+            "ledger_equity_matches_live": core.get("ledger_equity_matches_live", False),
         }
 
         # Include historical metrics if requested
         if include_historical:
             curve = self._get_historical_equity_curve()
+            has_history = bool(curve)
+            result["historical_status"] = "ok" if has_history else "empty"
+            result["history_available"] = has_history
             result["daily_returns"] = self.daily_returns()
-            result["cumulative_returns_pct"] = float(self.cumulative_returns())
-            result["cagr_pct"] = float(self.cagr())
-            dd = self.max_drawdown()
-            result["max_drawdown_pct"] = float(dd["max_drawdown"])
-            result["peak_date"] = dd.get("peak_date")
-            result["trough_date"] = dd.get("trough_date")
             result["equity_curve_dates"] = [p[0].isoformat() for p in curve]
             result["equity_curve_values"] = [float(p[1]) for p in curve]
+            if not has_history:
+                result["history_message"] = (
+                    "No daily_equity history recorded for this portfolio; "
+                    "no historical data was fabricated or backfilled."
+                )
+                result["cumulative_returns_pct"] = None
+                result["cagr_pct"] = None
+                result["max_drawdown_pct"] = None
+                result["peak_date"] = None
+                result["trough_date"] = None
+            else:
+                result["history_message"] = None
+                result["cumulative_returns_pct"] = float(self.cumulative_returns())
+                result["cagr_pct"] = float(self.cagr())
+                dd = self.max_drawdown()
+                result["max_drawdown_pct"] = float(dd["max_drawdown"])
+                result["peak_date"] = dd.get("peak_date")
+                result["trough_date"] = dd.get("trough_date")
 
         return result
 
     def to_csv(self, include_historical: bool = False) -> str:
         """Export performance metrics as CSV string."""
-        core = self.from_account(PortfolioAccount(self.portfolio_id))
+        core = self.current_metrics()
+        total_equity = "" if core["total_equity"] is None else f"{float(core['total_equity']):.2f}"
+        ledger_total = core.get("ledger_total_equity")
+        ledger_total_text = "" if ledger_total is None else f"{float(ledger_total):.2f}"
 
         lines = [
             "metric,value",
@@ -373,17 +506,33 @@ class PortfolioPerformanceCalculator:
             f"cash,{float(core['cash']):.2f}",
             f"long_market_value,{float(core['long_mv']):.2f}",
             f"short_market_value,{float(core['short_liability']):.2f}",
-            f"total_equity,{float(core['total_equity']):.2f}",
+            f"total_equity,{total_equity}",
             f"realized_pnl,{float(core['realized_pnl']):.2f}",
             f"unrealized_pnl,{float(core['unrealized_pnl']):.2f}",
             f"transaction_costs,{float(core['transaction_costs']):.2f}",
             f"borrowing_costs,{float(core['borrowing_costs']):.2f}",
             f"gross_exposure,{float(core['gross_exposure']):.2f}",
             f"net_exposure,{float(core['net_exposure']):.2f}",
+            f"valuation_status,{core.get('valuation_status', 'complete')}",
+            f"valuation_complete,{str(bool(core.get('valuation_complete', True))).lower()}",
+            "ledger_values_source,stored_snapshot",
+            f"ledger_snapshot_date,{core.get('ledger_snapshot_date') or ''}",
+            f"ledger_total_equity,{ledger_total_text}",
+            f"ledger_equity_matches_live,{str(bool(core.get('ledger_equity_matches_live', False))).lower()}",
         ]
 
         if include_historical:
             curve = self._get_historical_equity_curve()
+            has_history = bool(curve)
+            lines.append(f"historical_status,{'ok' if has_history else 'empty'}")
+            if not has_history:
+                lines.append("cumulative_returns_pct,")
+                lines.append("cagr_pct,")
+                lines.append("max_drawdown_pct,")
+            else:
+                lines.append(f"cumulative_returns_pct,{float(self.cumulative_returns()):.4f}")
+                lines.append(f"cagr_pct,{float(self.cagr()):.4f}")
+                lines.append(f"max_drawdown_pct,{float(self.max_drawdown()['max_drawdown']):.4f}")
             daily = self.daily_returns()
             lines.append("historical_data")
             lines.append("date,equity,daily_return_pct,cumulative_return_pct")

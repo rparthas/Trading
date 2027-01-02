@@ -361,20 +361,30 @@ SCHEMA_SQL = BASE_SCHEMA_SQL
 class Database:
     """SQLite database wrapper with typed operations."""
 
-    def __init__(self, path: Path | str | None = None) -> None:
+    def __init__(self, path: Path | str | None = None, *, read_only: bool = False) -> None:
         self.path = Path(path or DATABASE_PATH)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
+        if not read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = None
 
     def _get_connection(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = sqlite3.connect(str(self.path), isolation_level=None)
+            if self.read_only:
+                if not self.path.exists():
+                    raise FileNotFoundError(f"database does not exist: {self.path}")
+                uri = self.path.resolve().as_uri() + "?mode=ro"
+                self._conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+            else:
+                self._conn = sqlite3.connect(str(self.path), isolation_level=None)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA foreign_keys = ON")
         return self._conn
 
     def init_schema(self) -> None:
         """Create all tables and apply pending migrations."""
+        if self.read_only:
+            raise RuntimeError("cannot initialize schema on a read-only database")
         conn = self._get_connection()
         conn.executescript(BASE_SCHEMA_SQL)
 
@@ -1267,3 +1277,15 @@ def get_db() -> Database:
         _db = Database()
         _db.init_schema()
     return _db
+
+
+def get_readonly_db() -> Database:
+    """Return a database handle for read-only reporting without schema writes.
+
+    If a process-wide database has already been opened, reuse it; queries on it
+    are read-only by convention here. Otherwise open the configured file in
+    SQLite read-only mode so reporting never creates a file or migrates schema.
+    """
+    if _db is not None:
+        return _db
+    return Database(DATABASE_PATH, read_only=True)

@@ -1,121 +1,159 @@
 """Stage 12 — Calculate portfolio equity.
 
-Computes the total equity for a given session date by combining:
-- cash from the latest portfolio snapshot,
-- unrealized P&L of open positions (paper and/or db),
-- transaction costs already recorded.
-
-Returns a dict with per-portfolio equity and overall totals.
+Computes current portfolio equity using the shared live mark-to-market
+valuation and persists one ``daily_equity`` point per portfolio/session.
 """
 
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from data.db import get_db, PortfolioRepository, PositionRepository, PortfolioSnapshotRepository
 from config import load_strategy
+from data.db import (
+    DailyEquityRepository,
+    PortfolioRepository,
+    PositionRepository,
+    get_db,
+)
+from data.portfolio import PortfolioAccount
+from data.valuation import calculate_live_mark_to_market
+
+
+def _money(value: Any) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def calculate_portfolio_equity(
     session_date: date,
     *,
     cfg: dict | None = None,
+    loader: Any = None,
 ) -> dict[str, Any]:
-    """Calculate portfolio equity as of *session_date*.
+    """Calculate portfolio equity as of *session_date* and persist it.
 
     Parameters
     ----------
     session_date:
         The trading session date.
     cfg:
-        Optional configuration dict (unused directly but kept for API).
+        Optional configuration dict.
+    loader:
+        Optional market data loader (defaults to the configured loader).
 
     Returns
     -------
     dict
         ``{
             "portfolios": {id: {"cash": float, "total_equity": float, ...}},
-            "overall": {
-                "total_cash": float,
-                "long_market_value": float,
-                "short_market_value": float,
-                "total_equity": float,
-                "realized_pnl": float,
-                "unrealized_pnl": float,
-                "transaction_costs": float,
-                "gross_exposure": float,
-                "net_exposure": float,
-            },
+            "overall": {...},
         }``
     """
     cfg = cfg or load_strategy()
-    port_repo = PortfolioRepository(get_db())
-    snap_repo = PortfolioSnapshotRepository(get_db())
-    pos_repo = PositionRepository(get_db())
+    db = get_db()
+    db.init_schema()
+    port_repo = PortfolioRepository(db)
+    pos_repo = PositionRepository(db)
+    equity_repo = DailyEquityRepository(db)
 
-    # Resolve primary portfolio id ("primary-paper" or first found)
     portfolios = port_repo.list()
     if not portfolios:
         return {"error": "no portfolios found"}
-    selected_id = portfolios[0]["id"]  # assume first is primary
 
-    # Latest snapshot for this portfolio
-    try:
-        snaps = snap_repo.list(portfolio_id=selected_id)
-        latest_snap = dict(snaps[-1]) if snaps else {}
-    except Exception:
-        latest_snap = {}
-
-    result = {}
+    result: dict[str, Any] = {}
+    persisted: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
 
     for p in portfolios:
         pid = p["id"]
-        name = p["name"] or ""
-        snapshot = latest_snap if latest_snap else {}
-        cash = float(snapshot.get("cash", 0) or 0)
-        long_mv = float(snapshot.get("long_market_value", 0) or 0)
-        short_mv = float(snapshot.get("short_market_value", 0) or 0)
-        realized = float(snapshot.get("realized_pnl", 0) or 0)
-        unrealized = float(snapshot.get("unrealized_pnl", 0) or 0)
-        txn_cost = float(snapshot.get("transaction_costs", 0) or 0)
-        gross = long_mv + short_mv
-        net = long_mv - short_mv
-        total_equity = cash + gross
+        portfolio = dict(p)
+        name = portfolio.get("name") or ""
+        positions = [dict(row) for row in pos_repo.list(portfolio_id=pid)]
+        mtm = calculate_live_mark_to_market(
+            portfolio,
+            positions,
+            as_of=session_date,
+            loader=loader,
+            strategy=cfg,
+        )
+
+        account = PortfolioAccount(pid, read_only=True, db=db)
+        account.calculate_total_equity(persist=False)
+        summary = account.get_summary()
+
+        complete = bool(mtm.get("complete"))
+        missing_prices = list(mtm.get("missing_prices") or [])
+        if complete and mtm.get("current_capital") is not None:
+            total_equity: float | None = _money(mtm["current_capital"])
+        else:
+            # Never persist stale snapshot-ledger equity as daily history.
+            total_equity = None
+
+        long_mv = _money(summary.get("long_market_value", 0))
+        short_mv = _money(summary.get("short_market_value", 0))
+        gross = _money(abs(long_mv) + abs(short_mv))
+        net = _money(long_mv - short_mv)
 
         result[pid] = {
             "name": name,
-            "cash": cash,
+            "cash": _money(summary.get("cash", 0)),
             "long_market_value": long_mv,
             "short_market_value": short_mv,
             "total_equity": total_equity,
-            "realized_pnl": realized,
-            "unrealized_pnl": unrealized,
-            "transaction_costs": txn_cost,
+            "realized_pnl": _money(mtm.get("realized_pnl", 0)),
+            "unrealized_pnl": _money(mtm.get("unrealized_pnl", 0)),
+            "transaction_costs": _money(summary.get("transaction_costs", 0)),
             "gross_exposure": gross,
             "net_exposure": net,
+            "valuation_complete": complete,
+            "valuation_status": "complete" if complete else "incomplete",
+            "missing_prices": missing_prices,
+            "equity_persisted": complete,
         }
 
-    # Overall totals across all portfolios
-    total_cash = sum(v.get("cash", 0) for v in result.values() if isinstance(v.get("cash"), (int, float)))
-    total_long = sum(v.get("long_market_value", 0) for v in result.values() if isinstance(v.get("long_market_value"), (int, float)))
-    total_short = sum(v.get("short_market_value", 0) for v in result.values() if isinstance(v.get("short_market_value"), (int, float)))
-    total_gross = total_long + total_short
-    total_realized = sum(v.get("realized_pnl", 0) for v in result.values() if isinstance(v.get("realized_pnl"), (int, float)))
-    total_unrealized = sum(v.get("unrealized_pnl", 0) for v in result.values() if isinstance(v.get("unrealized_pnl"), (int, float)))
-    total_txn_cost = sum(v.get("transaction_costs", 0) for v in result.values() if isinstance(v.get("transaction_costs"), (int, float)))
+        if complete and total_equity is not None:
+            # One idempotent point per portfolio/session (upsert by repo).
+            equity_repo.record(pid, session_date, Decimal(str(total_equity)))
+            persisted.append({"portfolio_id": pid, "equity_date": session_date.isoformat(), "equity": total_equity})
+        else:
+            reason = (
+                "incomplete live valuation (missing/stale marks: "
+                + "; ".join(missing_prices)
+                + "); daily_equity not persisted"
+            ) if missing_prices else "incomplete live valuation; daily_equity not persisted"
+            skipped.append({
+                "portfolio_id": pid,
+                "equity_date": session_date.isoformat(),
+                "status": "skipped_incomplete",
+                "reason": reason,
+                "missing_prices": missing_prices,
+            })
+
+    total_cash = sum(v["cash"] for v in result.values())
+    total_long = sum(v["long_market_value"] for v in result.values())
+    total_short = sum(v["short_market_value"] for v in result.values())
+    total_gross = sum(v["gross_exposure"] for v in result.values())
+    total_realized = sum(v["realized_pnl"] for v in result.values())
+    total_unrealized = sum(v["unrealized_pnl"] for v in result.values())
+    total_txn_cost = sum(v["transaction_costs"] for v in result.values())
+    all_complete = all(v["valuation_complete"] for v in result.values())
+    total_equity = sum(v["total_equity"] for v in result.values() if v["total_equity"] is not None)
 
     overall = {
-        "total_cash": total_cash,
-        "long_market_value": total_long,
-        "short_market_value": total_short,
-        "total_equity": total_cash + total_gross,
-        "realized_pnl": total_realized,
-        "unrealized_pnl": total_unrealized,
-        "transaction_costs": total_txn_cost,
-        "gross_exposure": total_gross,
-        "net_exposure": total_long - total_short,
+        "total_cash": _money(total_cash),
+        "long_market_value": _money(total_long),
+        "short_market_value": _money(total_short),
+        "total_equity": _money(total_equity) if all_complete else None,
+        "realized_pnl": _money(total_realized),
+        "unrealized_pnl": _money(total_unrealized),
+        "transaction_costs": _money(total_txn_cost),
+        "gross_exposure": _money(total_gross),
+        "net_exposure": _money(total_long - total_short),
+        "valuation_complete": all_complete,
     }
 
     return {
         "portfolios": result,
         "overall": overall,
+        "daily_equity": persisted,
+        "skipped_daily_equity": skipped,
     }

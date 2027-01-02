@@ -267,70 +267,9 @@ def _load_portfolio_summary(portfolio_id: str) -> dict:
 
 def _calculate_portfolio_mark_to_market(portfolio: dict, positions: list[dict]) -> dict:
     """Mark open positions to the latest available cached close."""
-    from config import load_strategy
-    from data.loader import get_loader
+    from data.valuation import calculate_live_mark_to_market
 
-    today = date.today()
-    loader = get_loader()
-    strategy = load_strategy()
-    max_stale_days = int(strategy.get("data", {}).get("max_stale_days", 5))
-    open_positions = [p for p in positions if not p.get("exit_date")]
-    realized_pnl = sum(float(p.get("realized_pnl") or 0) for p in positions if p.get("exit_date"))
-    unrealized_pnl = 0.0
-    marks: list[dict] = []
-    missing: list[str] = []
-
-    for position in open_positions:
-        symbol = str(position.get("symbol") or "")
-        try:
-            frame = loader.load_ohlcv(symbol, today - timedelta(days=30), today)
-            if frame is None or frame.empty:
-                raise ValueError("no cached market data")
-            frame = frame.sort_index()
-            mark_date = frame.index[-1].date()
-            mark_price = float(frame.iloc[-1]["close"])
-            if not math.isfinite(mark_price) or mark_price <= 0:
-                raise ValueError("invalid latest close")
-            age_days = (today - mark_date).days
-            if age_days > max_stale_days:
-                raise ValueError(f"latest close {mark_date} is stale")
-        except Exception as exc:  # noqa: BLE001
-            missing.append(f"{symbol}: {exc}")
-            continue
-
-        entry = float(position["entry_price"])
-        shares = int(position["shares"])
-        direction = str(position.get("direction", "LONG")).upper()
-        pnl = (mark_price - entry) * shares
-        if direction == "SHORT":
-            pnl = -pnl
-        unrealized_pnl += pnl
-        marks.append({
-            "order_id": position.get("order_id"),
-            "symbol": symbol,
-            "direction": direction,
-            "shares": shares,
-            "entry_date": position.get("entry_date"),
-            "entry_price": entry,
-            "mark_price": mark_price,
-            "as_of": mark_date.isoformat(),
-            "market_value": mark_price * shares,
-            "unrealized_pnl": round(pnl, 2),
-        })
-
-    initial_capital = float(portfolio.get("initial_capital") or 0)
-    complete = not missing
-    as_of = min((m["as_of"] for m in marks), default=None)
-    return {
-        "current_capital": round(initial_capital + realized_pnl + unrealized_pnl, 2) if complete else None,
-        "initial_capital": initial_capital,
-        "realized_pnl": round(realized_pnl, 2),
-        "unrealized_pnl": round(unrealized_pnl, 2),
-        "complete": complete,
-        "as_of": as_of,
-        "marks": marks,
-        "missing_prices": missing,
-    }
+    return calculate_live_mark_to_market(portfolio, positions)
 
 
 def cmd_paper_positions_db(args: argparse.Namespace) -> int:
@@ -531,6 +470,44 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_config_yaml(data: object) -> None:
+    """Serialize configuration as readable, lossless YAML."""
+    from collections.abc import Mapping
+    from enum import Enum
+
+    import yaml
+
+    class _ConfigDumper(yaml.SafeDumper):
+        def increase_indent(self, flow: bool = False, indentless: bool = False):
+            return super().increase_indent(flow, False)
+
+    def plain(value: object) -> object:
+        if isinstance(value, Mapping):
+            return {str(k): plain(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [plain(v) for v in value]
+        if isinstance(value, (set, frozenset)):
+            return [plain(v) for v in sorted(value, key=str)]
+        if hasattr(value, "model_dump"):
+            return plain(value.model_dump())
+        if isinstance(value, Enum):
+            return plain(value.value)
+        if value is None or isinstance(value, (str, int, float, bool, bytes)):
+            return value
+        return str(value)
+
+    print(
+        yaml.dump(
+            plain(data),
+            Dumper=_ConfigDumper,
+            sort_keys=False,
+            default_flow_style=False,
+            allow_unicode=True,
+            width=120,
+        ).rstrip("\n")
+    )
+
+
 def cmd_config_show(args: argparse.Namespace) -> int:
     from config.loader import load_strategy_config
     from config.loader import load_strategy as load_strategy_yaml
@@ -544,9 +521,7 @@ def cmd_config_show(args: argparse.Namespace) -> int:
     if args.format == "json":
         _print_json(merged)
     else:
-        print(f"Strategy config (version: {cfg.version})")
-        for k, v in merged.items():
-            print(f"  {k}: {v}")
+        _print_config_yaml(merged)
     return 0
 
 
@@ -627,41 +602,68 @@ def cmd_portfolio_performance(args: argparse.Namespace) -> int:
 
     try:
         calc = PortfolioPerformanceCalculator(portfolio)
+        if not calc.portfolio_exists():
+            print(f"ERROR: portfolio {portfolio} not found", file=sys.stderr)
+            return 1
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: failed to build performance report: {exc}", file=sys.stderr)
         return 1
 
-    if output_format == "json":
-        _print_json_dict(calc.to_json(include_historical=include_historical))
-        return 0
-    if output_format == "csv":
-        print(calc.to_csv(include_historical=include_historical))
-        return 0
+    try:
+        if output_format == "json":
+            _print_json_dict(calc.to_json(include_historical=include_historical))
+            return 0
+        if output_format == "csv":
+            print(calc.to_csv(include_historical=include_historical))
+            return 0
 
-    # Text report
-    from data.portfolio import PortfolioAccount
-    account = PortfolioAccount(portfolio)
-    core = calc.from_account(account)
-    recon = calc.reconcile()
+        # Text report
+        core = calc.current_metrics()
+        recon = calc.reconcile()
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: failed to build performance report: {exc}", file=sys.stderr)
+        return 1
+
+    def _fmt(value: object) -> str:
+        if value is None:
+            return "Unavailable"
+        return f"{value:.2f}" if hasattr(value, "__format__") else str(value)
+
+    ledger_matches_live = bool(core.get("ledger_equity_matches_live", False))
+    valuation_complete = bool(core.get("valuation_complete", True))
     print(f"Portfolio performance report — {portfolio}")
     print(f"  Snapshot date:       {core['snapshot_date']}")
     print(f"  Initial capital:     {core['initial_capital']:.2f}")
-    print(f"  Cash:                {core['cash']:.2f}")
-    print(f"  Long market value:   {core['long_mv']:.2f}")
-    print(f"  Short liability:     {core['short_liability']:.2f}")
-    print(f"  Total equity:        {core['total_equity']:.2f}")
-    print(f"  Realized P&L:        {core['realized_pnl']:.2f}")
-    print(f"  Unrealized P&L:      {core['unrealized_pnl']:.2f}")
-    print(f"  Transaction costs:   {core['transaction_costs']:.2f}")
-    print(f"  Borrowing costs:     {core['borrowing_costs']:.2f}")
-    print(f"  Gross exposure:      {core['gross_exposure']:.2f}")
-    print(f"  Net exposure:        {core['net_exposure']:.2f}")
-    print(f"  Ledger reconciled:   {recon['reconciled']}")
+    print(f"  Cash:                {core['cash']:.2f}  (stored snapshot)")
+    print(f"  Long market value:   {core['long_mv']:.2f}  (stored snapshot)")
+    print(f"  Short liability:     {core['short_liability']:.2f}  (stored snapshot)")
+    print(f"  Total equity:        {_fmt(core['total_equity'])}  (live mark-to-market)")
+    print(f"  Realized P&L:        {core['realized_pnl']:.2f}  (live)")
+    print(f"  Unrealized P&L:      {core['unrealized_pnl']:.2f}  (live)")
+    print(f"  Transaction costs:   {core['transaction_costs']:.2f}  (stored snapshot)")
+    print(f"  Borrowing costs:     {core['borrowing_costs']:.2f}  (stored snapshot)")
+    print(f"  Gross exposure:      {core['gross_exposure']:.2f}  (stored snapshot)")
+    print(f"  Net exposure:        {core['net_exposure']:.2f}  (stored snapshot)")
+    if valuation_complete and ledger_matches_live:
+        print(f"  Ledger reconciled:   {recon['reconciled']}")
+    else:
+        print("  Ledger reconciled:   not applicable — stored snapshot ledger does not match live valuation")
+    if core.get("ledger_snapshot_date"):
+        print(f"  Ledger snapshot:     {core['ledger_snapshot_date']} (stored ledger equity {_fmt(core.get('ledger_total_equity'))})")
+    if core.get("valuation_as_of"):
+        print(f"  Marks as of:         {core['valuation_as_of']}")
+    if not valuation_complete:
+        missing = "; ".join(core.get("missing_prices") or [])
+        print(f"  Valuation:           incomplete{(' — missing marks: ' + missing) if missing else ''}")
     if include_historical:
-        print(f"  Cumulative returns:  {calc.cumulative_returns():.4f}%")
-        print(f"  CAGR:                {calc.cagr():.4f}%")
-        dd = calc.max_drawdown()
-        print(f"  Max drawdown:        {dd['max_drawdown']:.4f}")
+        curve = calc._get_historical_equity_curve()
+        if not curve:
+            print("  Historical metrics:  unavailable — no daily_equity history recorded")
+        else:
+            print(f"  Cumulative returns:  {calc.cumulative_returns():.4f}%")
+            print(f"  CAGR:                {calc.cagr():.4f}%")
+            dd = calc.max_drawdown()
+            print(f"  Max drawdown:        {dd['max_drawdown']:.4f}")
     return 0
 
 
@@ -1268,8 +1270,15 @@ def build_parser() -> argparse.ArgumentParser:
     # config
     p_config = sub.add_parser("config", help="Configuration commands")
     config_sub = p_config.add_subparsers(dest="config_command", required=True)
-    p_show = config_sub.add_parser("show", help="Print current strategy configuration")
-    p_show.add_argument("--format", choices=["text", "json"], default="text")
+    p_show = config_sub.add_parser(
+        "show", help="Print current strategy configuration as readable YAML or JSON"
+    )
+    p_show.add_argument(
+        "--format",
+        choices=["text", "yaml", "json"],
+        default="text",
+        help="Output format: text/yaml (indented YAML, default) or json",
+    )
     p_show.set_defaults(func=cmd_config_show)
 
     # health
@@ -1287,7 +1296,7 @@ def build_parser() -> argparse.ArgumentParser:
     # performance
     p_perf = sub.add_parser("performance", help="Portfolio performance report")
     p_perf.add_argument("--portfolio", default="primary-paper", help="Portfolio ID")
-    p_perf.add_argument("--historical", action="store_true", help="Include historical metrics")
+    p_perf.add_argument("--historical", action="store_true", help="Include historical metrics from recorded daily_equity history (empty if none)")
     p_perf.add_argument("--json", action="store_true", help="Output as JSON")
     p_perf.add_argument("--csv", action="store_true", help="Output as CSV")
     p_perf.add_argument("--format", choices=["text", "json", "csv"], default="text")

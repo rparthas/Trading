@@ -284,7 +284,7 @@ class DailyTradingOrchestrator:
 
     def _run_equity_stage(self) -> bool:
         return self._execute("equity", "calculate_equity", lambda: calculate_portfolio_equity(
-            self.session_date, cfg=self._cfg))
+            self.session_date, cfg=self._cfg, loader=self._loader_instance))
 
     def _run_report_stage(self) -> bool:
         run_id = self._stage_results.get("stage11_persist_decisions", {}).get("run_id")

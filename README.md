@@ -11,11 +11,11 @@ trading scan --date YYYY-MM-DD --verbose
 trading analyze SYMBOL --date YYYY-MM-DD
 trading run-daily --date YYYY-MM-DD [--export-json]
 trading backtest --start YYYY-MM-DD --end YYYY-MM-DD [--symbols SYMBOL ...]
-trading config show
+trading config show [--format text|yaml|json]
 trading health
 ```
 
-`trading run-daily` executes the staged EOD workflow and stores its full daily report in SQLite. Add `--export-json` to also write the report under `data/cache/daily_reports/`. See [the architecture guide](docs/architecture.md) for stage order, storage paths, paper flows, and scheduler details.
+`trading run-daily` executes the staged EOD workflow and stores its full daily report in SQLite. Add `--export-json` to also write the report under `data/cache/daily_reports/`. Its equity stage records one idempotent `daily_equity` point per portfolio/session using the same live valuation as `trading paper portfolio` and the current `trading performance` view. See [the architecture guide](docs/architecture.md) for stage order, storage paths, paper flows, and scheduler details. Backtests reuse the scanner and qualification rules, then simulate next-session-open entries with daily-bar exits; they are useful for historical strategy research and do not model execution costs. See the [Backtesting section](docs/architecture.md#backtesting) for assumptions, caveats, outputs, and CLI examples.
 
 ## CLI commands
 
@@ -24,7 +24,7 @@ trading health
 - `paper status|positions|refresh|orders|trades|portfolio|positions-db`
 - `backtest`
 - `config show`, `health`, `run-daily`
-- `performance`, `strategy-performance`
+- `performance` (current live mark-to-market view; `--historical` uses recorded `daily_equity` history), `strategy-performance`
 - `scheduler install|status|uninstall|run-now`
 - `experiment create|list|run|status|report|compare`
 - `regime classify`
@@ -34,7 +34,7 @@ Run `trading --help` and `trading <command> --help` for the current arguments. T
 
 ## Configuration and data
 
-Strategy and data settings are loaded from `config/strategy.yaml`; universe symbols are loaded from the CSV selected by that configuration (currently `config/nifty100.csv`), with metadata in `config/nifty100.meta.yaml`. The loader normalizes OHLCV and caches it as per-symbol Parquet files under `data/cache/`. SQLite state, including portfolios, orders, run state, and the authoritative paper journal, lives in `data/db/trading.db`.
+Strategy and data settings are loaded from `config/strategy.yaml`; universe symbols are loaded from the CSV selected by that configuration (currently `config/nifty100.csv`), with metadata in `config/nifty100.meta.yaml`. `trading config show` prints the merged strategy configuration as indented, readable YAML by default; `--format text` and `--format yaml` both select that YAML view, while `--format json` prints the same configuration as machine-readable JSON. The loader normalizes OHLCV and caches it as per-symbol Parquet files under `data/cache/`. SQLite state, including portfolios, orders, run state, and the authoritative paper journal, lives in `data/db/trading.db`.
 
 The optional explanation module in `llm/` can describe an already-built trade plan. It is not part of the scanner, daily workflow, or backtest execution path, and it does not define trade numbers. `OPENAI_API_KEY`, `OPENAI_BASE_URL` (or `OPENAI_API_BASE`), and `OPENAI_MODEL` are read by that module when called.
 

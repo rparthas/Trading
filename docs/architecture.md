@@ -51,17 +51,49 @@ flowchart TD
 9. Apply portfolio risk constraints.
 10. Create pending paper orders for the next session open.
 11. Persist scan decisions and configuration/version evidence.
-12. Calculate portfolio equity.
+12. Calculate portfolio equity using the shared live mark-to-market valuation and upsert one `daily_equity` record for each complete portfolio/session (reruns update the same portfolio/date rather than duplicating it; old history is not backfilled). Portfolios with incomplete or stale marks are skipped rather than recording stale ledger-snapshot equity, and the stage result lists them under `skipped_daily_equity` with `status: skipped_incomplete`, the reason, and missing marks; their `total_equity` is `None` and the overall stage `total_equity` is `None` when any portfolio is incomplete.
 13. Write the daily JSON report.
 
 The orchestrator records stage state and uses a database lock/idempotency checks to avoid repeating completed work unless forced. `trading scheduler install` uses macOS launchd and points it at `scheduler run-now`.
 
 **Static-inspection finding (runtime behavior not confirmed):** `scripts/scheduler_launchd.py:run_now()` launches `cli/main.py scheduler run-now` again. The scheduler command handler routes `run-now` back to `run_now()`, so source inspection shows a recursive subprocess path instead of a call to `run-daily`. This is a code-path finding only; no scheduler command was run to confirm runtime behavior.
 
-### Backtest
+### Backtesting
 
-`trading backtest --start ... --end ... [--symbols ...]` calls `backtest.engine.run_backtest` with the YAML strategy config and the same `data.loader.load_ohlcv` path. The engine walks dates, evaluates signals using the scanner/qualification path, and simulates entries and exits. The CLI prints text or JSON; the separate `python -m backtest.run` entry point also calls `backtest.reports.save_report`, writing `backtest/output/trades.csv` and `backtest/output/equity_curve.png`.
+The backtest is a historical research tool for seeing how the configured scan and trade-plan rules would have behaved on daily OHLCV bars. It helps inspect candidate timing, trade outcomes, and a simple realized-equity series. It is a deterministic bar-based simulation, not a replay of live orders or a forecast of future returns.
 
+#### What it simulates
+
+For each date in the requested interval, `backtest.engine.run_backtest` first checks open positions against that date's bar. It then calls `strategy.scanner.analyze_stock` for eligible symbols using data no later than the scan date. That path runs `strategy.qualification.qualify_trade` and `strategy.trade_plan.build_trade_plan`, including configured pattern detection, qualification gates, target construction, and position sizing. A qualified signal is recorded for that scan date and entered at the next available trading date in the combined loaded data, using that symbol's daily `open` as the fill price. The plan's stop, target, and share count are carried into the simulated position.
+
+On each later available bar, `strategy.exit_rules.check_bar_exit` applies these rules:
+
+- A maximum holding date exits at that bar's `close`. The date is calculated as entry date plus the configured maximum holding value in **calendar days**, even though the code variable is named `max_holding`.
+- Otherwise, a long exits at its stop if the bar's low touches or crosses it, or at its target if the high touches or crosses it. A short uses the inverse high/low checks. If both stop and target are touched in one daily bar, the stop wins because it is checked first.
+- Positions still open at the end of the requested trading dates are closed at the last available close on or before the end date, with reason `end_of_backtest`.
+
+Entry uses the next bar's open, but stop/target fills use the exact configured level after an intraday touch; the simulation does not model gaps through those levels. P&L is the directional price change multiplied by shares. Equity is updated when positions close; the recorded equity curve does not mark open positions to market each day.
+
+#### Universe, data, and relationship to other workflows
+
+By default, `trading backtest` uses the configured universe from `config/nifty100.csv`; `--symbols` replaces it with the supplied symbols. The engine preloads each symbol through the end date, starting at a calendar-month lookback before the requested start (one month more than `timeframe.lookback_months`), then uses the union of dates present in the loaded data frames as simulation dates. A symbol without a bar on a simulation date is skipped for that day's position check. The active loader normalizes OHLCV and uses the configured `yfinance` provider, `.NS` suffix, and Parquet cache under `data/cache/`.
+
+The signal and trade-plan logic is shared with scan/analyze, including qualification gates. The backtest does not call `scan_universe`, write scan audit files, run the daily orchestrator's staged workflow, process pending paper orders, update the SQLite portfolio, or invoke the optional LLM module. It also does not apply daily portfolio risk constraints as orders; its own portfolio constraint is the configured `risk.max_open_positions`, with each position's shares coming from the trade plan. It skips a symbol that already has a simulated open position.
+
+#### Results and limitations
+
+The normal CLI text summary reports initial capital, final equity, trade count, win rate, profit factor, expectancy, maximum drawdown, Sharpe ratio, and average holding days. `--format json` returns the serialized trades, equity-curve dates and values, and initial capital. Each trade includes symbol, direction, pattern, signal/entry/exit dates, prices, stop, target, shares, P&L, P&L percent, exit reason, holding days, and pattern observation ID. The metrics are in `backtest/metrics.py`; for example, Sharpe uses daily percentage changes of the recorded equity series and 252 periods per year.
+
+This is an idealized daily-bar model. There are no brokerage fees, taxes, slippage, liquidity/partial-fill constraints, or explicit market impact. A touched stop/target is filled at its level even if the open gapped past it, and ambiguous same-day stop/target touches resolve to the stop. The supplied symbols are whatever the current universe file contains, not a date-specific historical membership snapshot, so survivorship and symbol-history effects can matter. Data loading exceptions are skipped per symbol, and missing bars can postpone exit checks or leave gaps in the common simulation calendar. The equity curve records realized P&L, not daily mark-to-market, and it has an additional end-of-run limitation: the engine closes remaining positions and adds their trades after recording the final equity point. Those `end_of_backtest` exits therefore appear in the trade list and trade-based metrics, but their P&L is absent from the equity curve and displayed final equity; curve-based maximum drawdown and Sharpe also exclude it. Do not read “realized-only” as meaning every closed trade is reflected in equity.
+
+Run from the project root:
+
+```bash
+trading backtest --start 2023-01-01 --end 2023-12-31
+trading backtest --start 2023-01-01 --end 2023-12-31 --symbols RELIANCE TCS --format json
+```
+
+`--start` and `--end` are required ISO dates; `--symbols` and `--format text|json` are optional. This CLI prints a summary or JSON and does not save report files. The separate `python -m backtest.run` entry point accepts `--start`, `--end`, and optional `--symbols`, prints the summary, and writes `backtest/output/trades.csv` plus `backtest/output/equity_curve.png`.
 There is no source-enforced “backtest before live recommendations” gate in the CLI path. The daily paper workflow can be invoked independently. The LLM module is also not wired into scan, daily, or backtest execution.
 
 ## Data, configuration, and persistence
@@ -78,6 +110,8 @@ There is no source-enforced “backtest before live recommendations” gate in t
 The daily workflow evaluates existing pending orders and positions before scanning for new candidates. Candidates pass through risk constraints, then `generate_paper_orders` creates idempotent pending SQLite orders targeting the next session open (the helper skips weekends; holiday resolution is separate). A later daily run evaluates/fills due orders and updates positions and equity.
 
 The CLI exposes two related interfaces: `paper status|positions|refresh` covers the journal and legacy position refresh path; `paper orders|trades|portfolio|positions-db` reads the SQLite-backed portfolio model. The daily orchestrator loads the journal at startup and reconciles its SQLite-backed snapshot on exit.
+
+`paper portfolio` and the current `performance` report share `data/valuation.py:calculate_live_mark_to_market` for live open-position marks, realized/unrealized P&L, and current capital/equity, including short handling and incomplete/stale-mark behavior. In the current performance view, total equity, realized P&L, and unrealized P&L are live; cash, long/short market values, transaction/borrowing costs, and exposures are still loaded from the latest stored portfolio snapshot and are labeled as stored-snapshot values in text output and via `ledger_values_source: stored_snapshot` plus `ledger_snapshot_date`, `ledger_total_equity`, and `ledger_equity_matches_live` in JSON/CSV. When the stored snapshot ledger differs from live valuation or live marks are incomplete, text output marks `Ledger reconciled` as not applicable instead of reporting snapshot-only reconciliation as if it matched live equity. `performance` reporting is read-only: it uses `get_readonly_db()` (SQLite read-only mode when no process-wide database is already open), does not call schema initialization itself, does not migrate schema, create missing portfolios, or write baseline snapshots. `performance --historical` reads only recorded `daily_equity` rows; if none exist, text output says so explicitly, JSON uses `historical_status: empty` with `null` historical metrics/empty curves rather than misleading zeros, and CSV uses `historical_status,empty` with blank historical metric values rather than fabricated history.
 
 ## LLM boundary
 
