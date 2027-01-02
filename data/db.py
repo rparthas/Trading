@@ -36,7 +36,7 @@ from typing import Any, Iterator
 
 DATABASE_PATH = Path(__file__).resolve().parent.parent / "data" / "db" / "trading.db"
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 
 BASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -343,6 +343,16 @@ JOIN portfolios pf ON pf.id = p.portfolio_id
 WHERE (pf.id = 'primary-paper' OR lower(pf.name) IN ('primary paper', 'primary-paper'))
   AND NOT EXISTS (SELECT 1 FROM paper_journal_entries);
 """,
+    7: """
+CREATE TABLE IF NOT EXISTS daily_reports (
+    run_id TEXT PRIMARY KEY,
+    session_date DATE NOT NULL,
+    generated_at TEXT NOT NULL,
+    strategy_version TEXT NOT NULL,
+    summary_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_daily_reports_session_date ON daily_reports(session_date);
+""",
 }
 
 SCHEMA_SQL = BASE_SCHEMA_SQL
@@ -417,6 +427,17 @@ class Database:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+
+    def save_daily_report(self, run_id: str, session_date: str, generated_at: str,
+                          strategy_version: str, summary: dict[str, Any]) -> None:
+        """Persist one immutable daily report per workflow run."""
+        payload = json.dumps(summary, sort_keys=True, default=str)
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO daily_reports (run_id, session_date, generated_at, strategy_version, summary_json) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (run_id, session_date, generated_at, strategy_version, payload),
+            )
 
     @staticmethod
     def _decimal_to_str(value: Decimal | float | str | int | None) -> str | None:

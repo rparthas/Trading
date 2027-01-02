@@ -1281,6 +1281,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run-daily", help="Execute daily trading workflow")
     p_run.add_argument("--date", help="Trade date (YYYY-MM-DD)")
     p_run.add_argument("--force", action="store_true", help="Force re-execution of all stages")
+    p_run.add_argument("--export-json", action="store_true", help="Export report JSON to data/cache/daily_reports")
     p_run.set_defaults(func=cmd_run_daily)
 
     # performance

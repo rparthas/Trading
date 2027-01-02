@@ -10,6 +10,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 import json
+import uuid
+from data.db import get_db
 
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
@@ -21,6 +23,8 @@ def generate_daily_report(
     stage_results: dict[str, Any],
     *,
     cfg: dict | None = None,
+    run_id: str | None = None,
+    export_json: bool = False,
 ) -> dict[str, Any]:
     """Generate and persist a daily research report.
 
@@ -44,17 +48,27 @@ def generate_daily_report(
         }``
     """
     summary = _build_summary(session_date, stage_results, cfg)
-    report_path = _write_report(session_date, summary)
+    report_id = run_id or str(uuid.uuid4())
+    get_db().init_schema()
+    get_db().save_daily_report(
+        report_id, session_date.isoformat(), summary["generated_at"],
+        summary["strategy_version"], summary,
+    )
+    report_path = _write_report(session_date, summary) if export_json else None
 
     try:
-        display_path = str(report_path.relative_to(PROJECT_ROOT))
+        display_path = str(report_path.relative_to(PROJECT_ROOT)) if report_path else None
     except ValueError:
         # Report directory may be redirected outside the project (e.g. in tests).
-        display_path = str(report_path)
+        display_path = str(report_path) if report_path else None
 
     return {
         "session_date": session_date.isoformat(),
+        "run_id": report_id,
+        "generated_at": summary["generated_at"],
+        "strategy_version": summary["strategy_version"],
         "report_path": display_path,
+        "storage": "sqlite",
         "summary": summary,
     }
 

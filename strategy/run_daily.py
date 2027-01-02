@@ -88,11 +88,13 @@ class DailyTradingOrchestrator:
         config: dict | None = None,
         loader: Any | None = None,
         symbols: list[str] | None = None,
+        export_json: bool = False,
     ) -> None:
         self.db = get_db()
         self.run_state_repo = RunStateRepository(self.db)
         self.run_date = run_date or date.today()
         self.force = force
+        self.export_json = export_json
         self.config = config
         self._loader = loader
         self.symbols = symbols
@@ -285,8 +287,10 @@ class DailyTradingOrchestrator:
             self.session_date, cfg=self._cfg))
 
     def _run_report_stage(self) -> bool:
+        run_id = self._stage_results.get("stage11_persist_decisions", {}).get("run_id")
         return self._execute("report", "generate_daily_report", lambda: generate_daily_report(
-            self.session_date, self._stage_results, cfg=self._cfg))
+            self.session_date, self._stage_results, cfg=self._cfg, run_id=run_id,
+            export_json=self.export_json))
 
     def _stage_method(self, method_name: str) -> Callable[[], bool]:
         return getattr(self, method_name)  # type: ignore[no-any-return]
@@ -369,6 +373,7 @@ class DailyTradingOrchestrator:
                 "results": results,
                 "errors": [],
                 "report_path": report_path,
+                "report": {k: report.get(k) for k in ("run_id", "session_date", "generated_at", "strategy_version", "storage", "report_path")},
                 "last_completed_stage": last_completed,
             }
         finally:
@@ -479,6 +484,7 @@ def cmd_run_daily(args: argparse.Namespace) -> int:
     orchestrator = DailyTradingOrchestrator(
         run_date=run_date,
         force=args.force,
+        export_json=getattr(args, "export_json", False),
     )
     result = orchestrator.run()
     _print_run_summary(result)
@@ -508,6 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trading run-daily")
     parser.add_argument("--date", type=str, help="Trade date (YYYY-MM-DD)")
     parser.add_argument("--force", action="store_true", help="Force re-execution of all stages")
+    parser.add_argument("--export-json", action="store_true", help="Also export the report JSON to data/cache/daily_reports")
     parser.set_defaults(func=cmd_run_daily)
     return parser
 
