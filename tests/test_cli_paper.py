@@ -466,3 +466,27 @@ class TestCmdPaperPositionsDb:
             assert "not found" in captured.err
         finally:
             main_module._get_db = original_get_db
+
+
+def test_legacy_positions_command_reads_database(monkeypatch, tmp_path, capsys):
+    import data.db
+    import paper.journal
+    from cli.main import cmd_paper_positions
+    monkeypatch.setattr("data.db.DATABASE_PATH", tmp_path / "paper.db")
+    data.db._db = None
+    monkeypatch.setattr(paper.journal, "JOURNAL_PATH", tmp_path / "trades.json")
+    paper.journal.save_journal_to_db([
+        {"id": "db-position", "type": "paper", "status": "open", "symbol": "DBCO",
+         "direction": "LONG", "entry": 10, "shares": 2}
+    ])
+    # Divergent cache content must not affect CLI output.
+    paper.journal.JOURNAL_PATH.write_text("[]")
+
+    class Args:
+        direction = None
+        status = None
+        format = "json"
+
+    assert cmd_paper_positions(Args()) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["entries"][0]["id"] == "db-position"

@@ -32,6 +32,8 @@ class TestRunDailySuccess:
         monkeypatch.setattr("data.db.DATABASE_PATH", db_path)
         import data.db
         data.db._db = None  # reset global singleton
+        import paper.journal
+        monkeypatch.setattr(paper.journal, "JOURNAL_PATH", tmp_path / "trades.json")
 
         run_daily_fn = get_run_daily_fn()
         result = run_daily_fn(args_date="2025-01-15", config={})
@@ -52,6 +54,8 @@ class TestRunDailyFailure:
         monkeypatch.setattr("data.db.DATABASE_PATH", db_path)
         import data.db
         data.db._db = None
+        import paper.journal
+        monkeypatch.setattr(paper.journal, "JOURNAL_PATH", tmp_path / "trades.json")
 
         run_daily_fn = get_run_daily_fn()
 
@@ -70,6 +74,8 @@ class TestIdempotency:
         monkeypatch.setattr("data.db.DATABASE_PATH", db_path)
         import data.db
         data.db._db = None
+        import paper.journal
+        monkeypatch.setattr(paper.journal, "JOURNAL_PATH", tmp_path / "trades.json")
 
         run_daily_fn = get_run_daily_fn()
 

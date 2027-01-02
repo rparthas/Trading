@@ -133,9 +133,9 @@ def cmd_paper_status(args: argparse.Namespace) -> int:
 
 
 def cmd_paper_positions(args: argparse.Namespace) -> int:
-    from paper.journal import load_journal
+    from paper.journal import load_journal_from_db
 
-    entries = load_journal()
+    entries = load_journal_from_db()
 
     if args.direction:
         entries = [e for e in entries if e.get("direction") == args.direction]

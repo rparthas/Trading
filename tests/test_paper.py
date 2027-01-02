@@ -32,6 +32,29 @@ def isolated_journal(tmp_path, monkeypatch):
     path = tmp_path / "trades.json"
     monkeypatch.setattr("paper.journal.JOURNAL_PATH", path)
     monkeypatch.setattr("paper.journal.REJECTION_PATH", tmp_path / "rejections.json")
+    import data.db
+    monkeypatch.setattr("data.db.DATABASE_PATH", tmp_path / "paper.db")
+    data.db._db = None
+
+
+def test_journal_db_is_authoritative_and_json_is_cache():
+    from paper.journal import load_journal_from_db, save_journal
+    entry = {"id": "one", "type": "paper", "status": "open", "symbol": "RELIANCE"}
+    save_journal([entry])
+    assert load_journal_from_db() == [entry]
+    # Cache edits never change the database source of truth.
+    from paper.journal import JOURNAL_PATH
+    JOURNAL_PATH.write_text("[]")
+    assert load_journal_from_db() == [entry]
+
+
+def test_corrupt_legacy_cache_is_preserved_and_reported():
+    from paper.journal import JOURNAL_PATH, load_journal
+    JOURNAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    JOURNAL_PATH.write_text("{bad json")
+    with pytest.raises(ValueError, match="preserved for recovery"):
+        load_journal()
+    assert JOURNAL_PATH.read_text() == "{bad json"
 
 
 def test_open_paper_blocks_duplicate_symbol():

@@ -54,6 +54,9 @@ def isolated_journal(tmp_path, monkeypatch):
     import paper.journal
     path = tmp_path / "trades.json"
     monkeypatch.setattr("paper.journal.JOURNAL_PATH", path)
+    import data.db
+    monkeypatch.setattr("data.db.DATABASE_PATH", tmp_path / "journal.db")
+    data.db._db = None
     # Pre-populate journal with two open positions
     entries = [
         _make_entry("RELIANCE", date(2024, 1, 3)),
@@ -77,3 +80,21 @@ def test_multiple_same_session_exits_all_persisted():
         assert e["exit_reason"] == "stop"
     assert sum(e["pnl"] for e in closed) == -20.0
     assert 500000 + sum(e["pnl"] for e in closed) == 499980
+
+
+@pytest.mark.parametrize("trade_date", [
+    "2024-01-03",
+    "2024-01-03T09:01:12.265502",
+    "2024-01-03T09:01:12+05:30",
+])
+def test_same_session_idempotency_accepts_date_and_datetime_strings(trade_date):
+    from paper.journal import save_journal
+
+    entry = _make_entry("DATEFMT", date(2024, 1, 3))
+    entry["trade_date"] = trade_date
+    save_journal([entry])
+
+    result = evaluate_new_positions(date(2024, 1, 3), loader=StubLoader())
+
+    assert result["evaluated"] == 1
+    assert result["exited"][0]["symbol"] == "DATEFMT"

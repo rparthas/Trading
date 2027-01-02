@@ -36,7 +36,7 @@ from typing import Any, Iterator
 
 DATABASE_PATH = Path(__file__).resolve().parent.parent / "data" / "db" / "trading.db"
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 BASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -309,6 +309,39 @@ CREATE INDEX IF NOT EXISTS idx_detector_observations_scan ON detector_observatio
 """,
     5: """
 ALTER TABLE signal_evaluations ADD COLUMN evidence_ids TEXT NOT NULL DEFAULT '[]';
+""",
+    6: """
+CREATE TABLE IF NOT EXISTS paper_journal_entries (
+    id TEXT PRIMARY KEY,
+    ordinal INTEGER NOT NULL,
+    record_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_paper_journal_ordinal ON paper_journal_entries(ordinal);
+INSERT OR IGNORE INTO paper_journal_entries (id, ordinal, record_json)
+SELECT p.id,
+       ROW_NUMBER() OVER (ORDER BY p.entry_date DESC, p.id) - 1,
+       json_object(
+           'id', p.id,
+           'type', 'paper',
+           'status', CASE WHEN p.exit_date IS NULL THEN 'open' ELSE 'closed' END,
+           'symbol', p.symbol,
+           'direction', p.direction,
+           'entry', CAST(p.entry_price AS REAL),
+           'stop', CAST(p.stop AS REAL),
+           'target', CAST(p.target AS REAL),
+           'shares', p.shares,
+           'trade_date', p.entry_date,
+           'max_holding_days', p.max_holding_days,
+           'created_at', p.created_at,
+           'exit_date', p.exit_date,
+           'exit_price', CAST(p.exit_price AS REAL),
+           'exit_reason', p.exit_reason,
+           'pnl', CAST(p.realized_pnl AS REAL)
+       )
+FROM positions p
+JOIN portfolios pf ON pf.id = p.portfolio_id
+WHERE (pf.id = 'primary-paper' OR lower(pf.name) IN ('primary paper', 'primary-paper'))
+  AND NOT EXISTS (SELECT 1 FROM paper_journal_entries);
 """,
 }
 

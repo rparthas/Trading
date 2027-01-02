@@ -7,7 +7,7 @@ within the same session are closed out so post‑close orders never fill
 using today's prices.
 """
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
@@ -50,11 +50,10 @@ def evaluate_new_positions(
     loader = loader or get_loader()
     entries = load_journal()
 
-    today = session_date.isoformat()
     open_today = [
         e
         for e in paper_open_entries(entries)
-        if e.get("trade_date") == today
+        if _parse_trade_date(e.get("trade_date")) == session_date
     ]
 
     exited: list[dict[str, Any]] = []
@@ -64,7 +63,7 @@ def evaluate_new_positions(
 
     for entry in open_today:
         symbol = entry["symbol"]
-        entry_date = date.fromisoformat(entry["trade_date"])
+        entry_date = _parse_trade_date(entry["trade_date"])
         try:
             df = loader.load_ohlcv(symbol, entry_date, session_date)
         except Exception:
@@ -135,3 +134,20 @@ def evaluate_new_positions(
         "exited": exited,
         "kept": kept,
     }
+
+
+def _parse_trade_date(value: Any) -> date:
+    """Parse a stored trade date, accepting ISO date and datetime strings."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid trade_date value: {value!r}")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+        except ValueError as exc:
+            raise ValueError(f"Invalid trade_date value: {value!r}") from exc

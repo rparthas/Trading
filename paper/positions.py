@@ -1,4 +1,4 @@
-"""Paper positions persisted in the local trade journal."""
+"""Paper positions persisted in SQLite with a per-run JSON cache."""
 
 from __future__ import annotations
 
@@ -119,9 +119,9 @@ def open_paper_from_plan(
     notes: str = "",
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Atomically check configured risk limits and persist an accepted entry."""
-    from paper.journal import JOURNAL_PATH, _JOURNAL_LOCK, load_journal
+    from paper.journal import _JOURNAL_LOCK, load_journal
     with _JOURNAL_LOCK:
-        current = load_journal() if JOURNAL_PATH.exists() else entries
+        current = load_journal()
         return _open_paper_from_plan_unlocked(current, plan, cfg=cfg, notes=notes)
 
 

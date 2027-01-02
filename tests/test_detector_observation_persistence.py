@@ -93,6 +93,6 @@ def test_schema_migration_is_repeatable(tmp_path):
     db.init_schema()
     with db.transaction() as conn:
         versions = [row[0] for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions[-1] == 5
-    assert versions.count(5) == 1
+    assert versions[-1] == 6
+    assert versions.count(6) == 1
     db.close()

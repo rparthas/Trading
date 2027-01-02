@@ -335,6 +335,9 @@ class DailyTradingOrchestrator:
             }
 
         try:
+            # Load the canonical journal into the process cache at run start.
+            from paper.journal import load_journal
+            load_journal()
             last_completed: Optional[str] = None
             for display, key, method_name in STAGE_ORDER:
                 print(f"--- Stage {display} ---")
@@ -369,7 +372,14 @@ class DailyTradingOrchestrator:
                 "last_completed_stage": last_completed,
             }
         finally:
-            self._release_lock()
+            try:
+                from paper.journal import load_journal_from_db, save_journal_to_db
+                # Stages update SQLite as they run. Re-read before final save so
+                # interrupted runs cannot overwrite newer committed state with a
+                # stale in-memory snapshot.
+                save_journal_to_db(load_journal_from_db())
+            finally:
+                self._release_lock()
 
     def _public_results(self, report_path: str | None) -> dict[str, Any]:
         """Build a compact, JSON-safe summary of the run."""
